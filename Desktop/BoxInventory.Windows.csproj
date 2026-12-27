@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>BoxInventory-Windows</AssemblyName>
+    <Version>1.4.0</Version>
+    <Product>Коробки</Product>
+    <Description>Каталог коробок и печать QR-этикеток</Description>
+    <ApplicationIcon>BoxInventory.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="InventoryChecks" />
+    <EmbeddedResource Include="../assets/*LICENSE*;../assets/*NOTICE*" />
+    <PackageReference Include="ZXing.Net" Version="0.16.11" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
+  </ItemGroup>
+</Project>

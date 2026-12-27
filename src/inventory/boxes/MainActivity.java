@@ -1,0 +1,1291 @@
+package inventory.boxes;
+
+import android.content.res.Configuration;
+import android.graphics.Color;
+import android.view.inputmethod.EditorInfo;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import java.text.Collator;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.Manifest;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.pm.PackageManager;
+import android.content.Intent;
+import android.graphics.BitmapFactory;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.print.PrintAttributes;
+import android.print.PrintManager;
+import android.provider.MediaStore;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextWatcher;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowManager;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.function.Consumer;
+
+import com.google.android.gms.auth.api.identity.AuthorizationResult;
+import com.google.android.gms.auth.api.identity.Identity;
+
+public final class MainActivity extends Activity {
+    private static final int SCAN = 1, PHOTO = 2, CAPTURE = 3, PDF = 4, SAVE_ZIP = 5, IMPORT = 6;
+    private static final int GOOGLE_AUTH = 7;
+    private static final ExecutorService IO = Executors.newSingleThreadExecutor();
+    private final Locale russian = Locale.forLanguageTag("ru");
+    private InventoryViews ui;
+    private InventoryFiles files;
+    private SyncController sync;
+    private Inventory inventory;
+    private String screen = "catalog", boxId, search = "", captureName, exportBoxId;
+    private static final String[] SORTS = {"Сначала новые", "По названию", "По месту", "По количеству"};
+    private String cloudParent = "catalog", backupParent = "cloud";
+    private int theme, order, catalogY, detailY;
+    private ScrollView scroll;
+    private TextView resultTitle;
+    private LinearLayout root, body, bar, list, header;
+    private EditText itemName, itemQuantity;
+    private Bundle itemDraft;
+    private boolean busy;
+    private long shownRevision;
+    private TextView syncStatus;
+    private final Handler timer = new Handler(Looper.getMainLooper());
+    private final Runnable syncListener = this::refreshScreen;
+    private final Runnable poll = new Runnable() {
+        @Override public void run() {
+            sync.request();
+            timer.postDelayed(this, 20_000);
+        }
+    };
+
+    @Override public void onCreate(Bundle state) {
+        theme = getPreferences(MODE_PRIVATE).getInt("theme", 0);
+        order = getPreferences(MODE_PRIVATE).getInt("order", 0);
+        boolean systemDark = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+        boolean dark = theme == 2 || (theme == 0 && systemDark);
+        setTheme(dark ? R.style.AppThemeDark : R.style.AppTheme);
+        super.onCreate(state);
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+        ui = new InventoryViews(this, dark);
+        files = new InventoryFiles(getFilesDir());
+        sync = SyncController.get(this);
+        if (state != null) {
+            screen = state.getString("screen", "catalog");
+            cloudParent = state.getString("cloudParent", "catalog");
+            backupParent = state.getString("backupParent", "cloud");
+            catalogY = state.getInt("catalogY");
+            detailY = state.getInt("detailY");
+            boxId = state.getString("box");
+            search = state.getString("search", "");
+            itemDraft = state.getBundle("draft");
+            captureName = state.getString("capture");
+            exportBoxId = state.getString("exportBox");
+        }
+        try {
+            inventory = sync.load();
+            shownRevision = sync.revision();
+            render();
+        } catch (Exception unreadable) {
+            layout("Коробки", null);
+            ui.add(body, ui.text("Не удалось открыть журнал", 25, ui.ink, true), 18);
+            ui.add(body, ui.text("Можно восстановить данные из резервной копии.", 16, ui.muted, false), 12);
+            ui.add(body, ui.button("Восстановить из ZIP", true, this::pickBackup), 20);
+        }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        sync.observe(syncListener);
+        sync.schedulePeriodic();
+        timer.post(poll);
+        refreshScreen();
+    }
+
+    @Override protected void onPause() {
+        timer.removeCallbacks(poll);
+        sync.removeObserver(syncListener);
+        super.onPause();
+    }
+
+    private void refreshScreen() {
+        if (syncStatus != null) syncStatus.setText(syncMessage());
+        if (busy || inventory == null || shownRevision == sync.revision()
+                || !(screen.equals("catalog") || screen.equals("box"))) return;
+        if (getCurrentFocus() instanceof EditText) return;
+        readLatest(null);
+    }
+
+    private void readLatest(Runnable after) {
+        long revision = sync.revision();
+        IO.execute(() -> {
+            try {
+                Inventory latest = sync.load();
+                runOnUiThread(() -> {
+                    if (isDestroyed() || isFinishing() || busy) return;
+                    rememberScroll();
+                    inventory = latest;
+                    shownRevision = revision;
+                    if (after != null) after.run();
+                    else if ((screen.equals("catalog") || screen.equals("box")) && !(getCurrentFocus() instanceof EditText)) render();
+                });
+            } catch (Exception ignored) { }
+        });
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        snapshotDraft();
+        rememberScroll();
+        state.putInt("catalogY", catalogY);
+        state.putInt("detailY", detailY);
+        state.putString("screen", screen);
+        state.putString("cloudParent", cloudParent);
+        state.putString("backupParent", backupParent);
+        state.putString("box", boxId);
+        state.putString("search", search);
+        state.putBundle("draft", itemDraft);
+        state.putString("capture", captureName);
+        state.putString("exportBox", exportBoxId);
+        super.onSaveInstanceState(state);
+    }
+
+    private void render() {
+        itemName = null;
+        itemQuantity = null;
+        Inventory.Box box = inventory.find(boxId);
+        if (screen.equals("settings")) { settings(); return; }
+        if (screen.equals("cloud")) { cloud(); return; }
+        if (screen.equals("backups")) { backups(); return; }
+        if (box == null) screen = "catalog";
+        switch (screen) {
+            case "box": detail(box); break;
+            case "item": if (itemDraft != null) editor(); else showBox(box.id); break;
+            case "qr": label(box); break;
+            default: catalog();
+        }
+    }
+
+    private void layout(String title, Runnable back) {
+        syncStatus = null;
+        root = ui.column();
+        root.setBackgroundColor(ui.paper);
+        root.setFocusableInTouchMode(true);
+        // Keep forms and lists readable on tablets and resizable desktop windows.
+        root.addOnLayoutChangeListener((view, left, top, right, bottom, l, t, r, b) -> {
+            int side = Math.max(0, (right - left - ui.dp(720)) / 2);
+            if (view.getPaddingLeft() != side) view.setPadding(side, 0, side, 0);
+        });
+        header = ui.row();
+        header.setPadding(ui.dp(back == null ? 19 : 6), ui.dp(8), ui.dp(9), ui.dp(6));
+        if (back != null) header.addView(ui.iconButton("Назад", R.drawable.ic_back, ui.ink, back));
+        TextView heading = ui.text(title, back == null ? 28 : 21, ui.ink, true);
+        heading.setAccessibilityHeading(true);
+        ui.equal(header, heading, back == null ? 0 : 6);
+        if (back == null && inventory != null) {
+            header.addView(ui.iconButton("Синхронизация", R.drawable.ic_sync, ui.ink, () -> navigate("cloud")));
+            header.addView(ui.iconButton("Настройки", R.drawable.ic_settings, ui.ink, () -> navigate("settings")));
+        }
+        root.addView(header);
+        scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setClipToPadding(false);
+        body = ui.column();
+        body.setPadding(ui.dp(17), ui.dp(3), ui.dp(17), ui.dp(16));
+        scroll.addView(body);
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        bar = ui.row();
+        ui.pad(bar, 17, 11);
+        bar.setVisibility(View.GONE);
+        root.addView(bar);
+        setContentView(root);
+        root.requestFocus();
+    }
+
+    private void actions(String secondary, Runnable secondaryAction, String primary, Runnable primaryAction) {
+        bar.setVisibility(View.VISIBLE);
+        if (secondary != null) ui.equal(bar, ui.button(secondary, false, secondaryAction), 0);
+        ui.equal(bar, ui.button(primary, true, primaryAction), secondary == null ? 0 : 10);
+    }
+
+    private void navigate(String next) {
+        hideKeyboard();
+        rememberScroll();
+        if (next.equals("cloud") && !screen.equals("backups")) cloudParent = screen;
+        if (next.equals("backups")) backupParent = screen;
+        screen = next;
+        render();
+    }
+
+    private void rememberScroll() {
+        if (scroll != null && screen.equals("catalog")) catalogY = scroll.getScrollY();
+        if (scroll != null && screen.equals("box")) detailY = scroll.getScrollY();
+    }
+
+    private void restoreScroll(int y) {
+        ScrollView page = scroll;
+        if (y > 0) page.post(() -> page.scrollTo(0, y));
+    }
+
+    private void showBox(String id) {
+        if (!id.equals(boxId)) detailY = 0;
+        boxId = id;
+        navigate("box");
+    }
+
+    @Override public void onBackPressed() {
+        if (busy) return;
+        switch (screen) {
+            case "item": cancelItem(); break;
+            case "qr": navigate("box"); break;
+            case "backups": navigate(backupParent); break;
+            case "cloud": navigate(cloudParent); break;
+            case "settings":
+            case "box": navigate("catalog"); break;
+            default:
+                if (!search.isEmpty()) {
+                    search = "";
+                    catalogY = 0;
+                    render();
+                } else super.onBackPressed();
+        }
+    }
+
+    private void settings() {
+        layout("Настройки", () -> navigate("catalog"));
+        ui.add(body, ui.text("Тема оформления", 19, ui.ink, true), 10);
+        LinearLayout themes = panel(ui.surface, 18);
+        ui.pad(themes, 8, 6);
+        String[] choices = {"Как в системе", "Светлая", "Тёмная"};
+        for (int i = 0; i < choices.length; i++) {
+            int choice = i;
+            TextView option = ui.text(choices[i], 16, choice == theme ? ui.accent : ui.ink, choice == theme);
+            option.setGravity(Gravity.CENTER_VERTICAL);
+            ui.pad(option, 12, 12);
+            option.setMinHeight(ui.dp(50));
+            option.setSelected(choice == theme);
+            if (choice == theme) option.setCompoundDrawables(null, null, ui.icon(R.drawable.ic_check, ui.accent, 22), null);
+            option.setBackground(ui.touch(choice == theme ? ui.soft : Color.TRANSPARENT, 12, 0));
+            option.setOnClickListener(v -> {
+                if (theme == choice) return;
+                getPreferences(MODE_PRIVATE).edit().putInt("theme", choice).apply();
+                recreate();
+            });
+            ui.add(themes, option, 2);
+        }
+        ui.add(body, themes, 10);
+        ui.add(body, ui.text("Данные", 19, ui.ink, true), 22);
+        option("Синхронизация", sync.connected() ? sync.accountLabel() : "Только на этом устройстве",
+                R.drawable.ic_sync, () -> navigate("cloud"));
+        option("Резервные копии", "Файлы, Google Диск и DocSpace", R.drawable.ic_archive, () -> navigate("backups"));
+    }
+
+    private void option(String title, String detail, int icon, Runnable click) {
+        LinearLayout row = ui.row();
+        row.setBackground(ui.touch(ui.surface, 16, ui.line));
+        ui.pad(row, 14, 14);
+        ImageView symbol = new ImageView(this);
+        symbol.setImageDrawable(ui.icon(icon, ui.accent, 24));
+        row.addView(symbol, new LinearLayout.LayoutParams(ui.dp(26), ui.dp(26)));
+        LinearLayout copy = ui.column();
+        ui.equal(row, copy, 13);
+        ui.add(copy, ui.text(title, 16, ui.ink, true), 0);
+        ui.add(copy, ui.text(detail, 14, ui.muted, false), 3);
+        addChevron(row);
+        row.setOnClickListener(v -> click.run());
+        ui.add(body, row, 9);
+    }
+
+    private void addChevron(LinearLayout row) {
+        ImageView arrow = new ImageView(this);
+        arrow.setImageDrawable(ui.icon(R.drawable.ic_chevron, ui.muted, 18));
+        row.addView(arrow, new LinearLayout.LayoutParams(ui.dp(18), ui.dp(18)));
+    }
+
+    private void catalog() {
+        layout("Коробки", null);
+        LinearLayout overview = ui.row();
+        overview.setBackground(ui.banner());
+        overview.setPadding(ui.dp(19), ui.dp(9), ui.dp(10), ui.dp(9));
+        LinearLayout totals = ui.column();
+        ui.equal(overview, totals, 0);
+        long total = 0;
+        for (Inventory.Box box : inventory.boxes) total += units(box);
+        ui.add(totals, ui.text(count(inventory.boxes.size(), "коробка", "коробки", "коробок"), 24, Color.WHITE, true), 0);
+        ui.add(totals, ui.text(count(total, "предмет", "предмета", "предметов"), 16, 0xFFEDEAFF, false), 2);
+        ImageView art = new ImageView(this);
+        art.setImageResource(R.drawable.box_stack);
+        overview.addView(art, new LinearLayout.LayoutParams(ui.dp(110), ui.dp(85)));
+        ui.add(body, overview, 1);
+        if (sync.connected()) {
+            syncStatus = ui.shortText(syncMessage(), 13, ui.muted, false);
+            ui.prefix(syncStatus, sync.meshConnected() ? R.drawable.ic_mesh : R.drawable.ic_cloud, ui.accent, 18);
+            ui.pad(syncStatus, 2, 8);
+            syncStatus.setOnClickListener(v -> navigate("cloud"));
+            ui.add(body, syncStatus, 1);
+        }
+
+        FrameLayout searchBox = new FrameLayout(this);
+        EditText filter = ui.field("Найти коробку или предмет", search, 120);
+        filter.setInputType(InputType.TYPE_CLASS_TEXT);
+        filter.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        filter.setTextSize(15);
+        filter.setPadding(ui.dp(14), ui.dp(10), ui.dp(search.isEmpty() ? 10 : 47), ui.dp(10));
+        ui.prefix(filter, R.drawable.ic_search, ui.muted, 21);
+        filter.setCompoundDrawablePadding(ui.dp(10));
+        searchBox.addView(filter, new FrameLayout.LayoutParams(-1, -2));
+        View clear = ui.iconButton("Очистить поиск", R.drawable.ic_clear, ui.muted, () -> filter.setText(""));
+        clear.setVisibility(search.isEmpty() ? View.GONE : View.VISIBLE);
+        searchBox.addView(clear, new FrameLayout.LayoutParams(ui.dp(48), ui.dp(48), Gravity.END | Gravity.CENTER_VERTICAL));
+        ui.add(body, searchBox, sync.connected() ? 1 : 14);
+
+        LinearLayout toolbar = ui.row();
+        resultTitle = ui.text("", 18, ui.ink, true);
+        resultTitle.setAccessibilityHeading(true);
+        ui.equal(toolbar, resultTitle, 0);
+        TextView sort = ui.text(SORTS[order], 14, ui.accent, true);
+        ui.prefix(sort, R.drawable.ic_sort, ui.accent, 17);
+        ui.pad(sort, 6, 8);
+        sort.setMinHeight(ui.dp(48));
+        sort.setBackground(ui.touch(Color.TRANSPARENT, 12, 0));
+        sort.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("Сортировка")
+                .setSingleChoiceItems(SORTS, order, (dialog, selected) -> {
+                    dialog.dismiss();
+                    order = selected;
+                    getPreferences(MODE_PRIVATE).edit().putInt("order", order).apply();
+                    sort.setText(SORTS[order]);
+                    showMatchingBoxes();
+                }).setNegativeButton("Отмена", null).show());
+        toolbar.addView(sort);
+        if (!inventory.boxes.isEmpty()) ui.add(body, toolbar, 5);
+        list = ui.column();
+        ui.add(body, list, 0);
+        filter.setOnFocusChangeListener((v, focused) -> {
+            overview.setVisibility(focused ? View.GONE : View.VISIBLE);
+            if (syncStatus != null) syncStatus.setVisibility(focused ? View.GONE : View.VISIBLE);
+            if (focused) scroll.scrollTo(0, 0);
+            else refreshScreen();
+        });
+        filter.setOnEditorActionListener((v, action, key) -> {
+            if (action != EditorInfo.IME_ACTION_SEARCH) return false;
+            hideKeyboard();
+            root.requestFocus();
+            return true;
+        });
+        filter.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence value, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence value, int start, int before, int count) {
+                search = value.toString();
+                clear.setVisibility(search.isEmpty() ? View.GONE : View.VISIBLE);
+                filter.setPadding(ui.dp(14), ui.dp(10), ui.dp(search.isEmpty() ? 10 : 47), ui.dp(10));
+                showMatchingBoxes();
+            }
+            @Override public void afterTextChanged(Editable value) { }
+        });
+        showMatchingBoxes();
+        restoreScroll(catalogY);
+        bar.setVisibility(View.VISIBLE);
+        ui.equal(bar, ui.action("Коробка", R.drawable.ic_plus, false, () -> boxForm(null)), 0);
+        ui.equal(bar, ui.action("Сканер QR", R.drawable.ic_scan, true,
+                () -> launch(new Intent(this, ScannerActivity.class), SCAN)), 10);
+    }
+
+    private static long units(Inventory.Box box) {
+        long amount = 0;
+        for (Inventory.Item item : box.items) amount += item.quantity;
+        return amount;
+    }
+
+    private String normalize(String value) { return value.toLowerCase(russian).replace('ё', 'е'); }
+
+    private void showMatchingBoxes() {
+        list.removeAllViews();
+        String query = normalize(search.trim());
+        String id = BoxQr.idFromCode(query);
+        if (id != null) query = id;
+        List<Inventory.Box> boxes = new ArrayList<>(inventory.boxes);
+        Collator alphabetical = Collator.getInstance(russian);
+        alphabetical.setStrength(Collator.PRIMARY);
+        Comparator<Inventory.Box> byName = Comparator.comparing(box -> box.name, alphabetical);
+        if (order == 1) boxes.sort(byName);
+        if (order == 2) boxes.sort(Comparator.comparing((Inventory.Box box) -> box.place.isEmpty())
+                .thenComparing(box -> box.place, alphabetical).thenComparing(byName));
+        if (order == 3) boxes.sort(Comparator.comparingLong(MainActivity::units).reversed().thenComparing(byName));
+
+        for (Inventory.Box box : boxes) {
+            String match = null;
+            boolean direct = normalize(box.name + " " + box.place + " " + box.id).contains(query);
+            if (!direct) {
+                for (Inventory.Item item : box.items) {
+                    if (normalize(item.name).contains(query)) { match = item.name; break; }
+                }
+                if (match == null) continue;
+            }
+            LinearLayout tile = ui.row();
+            ui.pad(tile, 12, 13);
+            tile.setBackground(ui.touch(ui.surface, 17, ui.line));
+            ImageView icon = new ImageView(this);
+            icon.setBackground(ui.shape(ui.soft, 13));
+            icon.setImageDrawable(ui.icon(R.drawable.ic_box, ui.accent, 26));
+            ui.pad(icon, 10, 10);
+            tile.addView(icon, new LinearLayout.LayoutParams(ui.dp(46), ui.dp(46)));
+            LinearLayout copy = ui.column();
+            ui.equal(tile, copy, 12);
+            ui.add(copy, ui.shortText(box.name, 17, ui.ink, true), 0);
+            boolean location = !box.place.isEmpty();
+            TextView subtitle = ui.shortText(location ? box.place : shortId(box), 13, ui.muted, false);
+            if (location) ui.prefix(subtitle, R.drawable.ic_place, ui.muted, 14);
+            ui.add(copy, subtitle, 3);
+            if (match != null) ui.add(copy, ui.shortText(match, 14, ui.accent, true), 5);
+            long amount = units(box);
+            TextView quantity = ui.text(amount == 0 ? "Пусто" : amount + " шт.", 13, ui.muted, true);
+            ui.pad(quantity, 8, 0);
+            tile.addView(quantity);
+            addChevron(tile);
+            tile.setOnClickListener(view -> showBox(box.id));
+            ui.add(list, tile, list.getChildCount() == 0 ? 1 : 9);
+        }
+        resultTitle.setText(query.isEmpty() ? "Все коробки" : "Найдено · " + list.getChildCount());
+        if (list.getChildCount() == 0) {
+            if (inventory.boxes.isEmpty()) {
+                empty(list, "Пока нет коробок", sync.connected()
+                        ? "Создайте первую коробку или дождитесь обновления общей базы."
+                        : "Нажмите «+ Коробка», чтобы добавить первую коробку, или подключитесь к общей базе.");
+                if (!sync.connected())
+                    ui.add(list, ui.action("Подключить базу", R.drawable.ic_sync, false, () -> navigate("cloud")), 14);
+            } else empty(list, "Ничего не найдено", "Попробуйте другое название, место хранения или ID коробки.");
+        }
+    }
+
+    private String shortId(Inventory.Box box) {
+        return "ID " + box.id.substring(0, 8).toUpperCase(Locale.ROOT);
+    }
+
+    private void detail(Inventory.Box box) {
+        layout("Карточка коробки", () -> navigate("catalog"));
+        header.addView(ui.iconButton("Изменить коробку", R.drawable.ic_edit, ui.ink, () -> boxForm(box)));
+        LinearLayout hero = panel(ui.accent, 20);
+        hero.setBackground(ui.banner());
+        ui.add(hero, ui.text(box.name, 25, Color.WHITE, true), 0);
+        if (!box.place.isEmpty()) {
+            TextView place = ui.text(box.place, 15, 0xFFEDEAFF, false);
+            ui.prefix(place, R.drawable.ic_place, 0xFFEDEAFF, 17);
+            ui.add(hero, place, 5);
+        }
+        LinearLayout tools = ui.row();
+        TextView id = ui.text(shortId(box), 13, Color.WHITE, true);
+        ui.prefix(id, R.drawable.ic_copy, Color.WHITE, 16);
+        id.setMinHeight(ui.dp(48));
+        id.setGravity(Gravity.CENTER_VERTICAL);
+        id.setContentDescription("Скопировать ID коробки " + box.id);
+        id.setOnClickListener(v -> copyId(box));
+        ui.equal(tools, id, 0);
+        Button qr = ui.button("QR-этикетка", false, () -> navigate("qr"));
+        qr.setBackground(ui.touch(Color.WHITE, 12, 0));
+        qr.setTextColor(0xFF493BA3);
+        ui.prefix(qr, R.drawable.ic_qr, 0xFF493BA3, 19);
+        qr.setTextSize(14);
+        tools.addView(qr);
+        ui.add(hero, tools, 16);
+        ui.add(body, hero, 0);
+
+        LinearLayout title = ui.row();
+        ui.equal(title, ui.text("Содержимое", 19, ui.ink, true), 0);
+        title.addView(ui.text(units(box) + " шт.", 15, ui.muted, true));
+        ui.add(body, title, 19);
+        if (box.items.isEmpty()) empty(body, "Коробка пока пуста", "Добавьте предметы, количество и фотографии.");
+        for (Inventory.Item item : box.items) {
+            LinearLayout tile = ui.row();
+            tile.setPadding(ui.dp(12), ui.dp(11), ui.dp(5), ui.dp(11));
+            tile.setBackground(ui.touch(ui.surface, 17, ui.line));
+            if (item.photo != null) {
+                ImageView thumb = image(item.photo, 160, true);
+                thumb.setContentDescription("Увеличить фото · " + item.name);
+                thumb.setOnClickListener(v -> photoPreview(item.name, item.photo));
+                tile.addView(thumb, new LinearLayout.LayoutParams(ui.dp(50), ui.dp(50)));
+            }
+            LinearLayout copy = ui.column();
+            ui.equal(tile, copy, item.photo != null ? 11 : 3);
+            ui.add(copy, ui.text(item.name, 16, ui.ink, true), 0);
+            ui.add(copy, ui.text(item.quantity + " шт.", 14, ui.muted, false), 3);
+            tile.addView(ui.iconButton("Извлечь · " + item.name, R.drawable.ic_minus, ui.accent,
+                    () -> changeUnits(box, item, false)));
+            tile.addView(ui.iconButton("Пополнить · " + item.name, R.drawable.ic_plus, ui.accent,
+                    () -> changeUnits(box, item, true)));
+            tile.setOnClickListener(view -> beginItem(item));
+            ui.add(body, tile, 9);
+        }
+        restoreScroll(detailY);
+        bar.setVisibility(View.VISIBLE);
+        ui.equal(bar, ui.action("Добавить предмет", R.drawable.ic_plus, true, () -> beginItem(null)), 0);
+    }
+
+    private void copyId(Inventory.Box box) {
+        getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("ID коробки", box.id));
+        notice("Полный ID коробки скопирован");
+    }
+
+    private void photoPreview(String title, String photo) {
+        ImageView preview = image(photo, 1080, false);
+        preview.setAdjustViewBounds(true);
+        new AlertDialog.Builder(this).setTitle(title).setView(preview).setPositiveButton("Закрыть", null).show();
+    }
+
+    private LinearLayout panel(int color, int radius) {
+        LinearLayout panel = ui.column();
+        ui.pad(panel, 16, 16);
+        panel.setBackground(ui.shape(color, radius));
+        return panel;
+    }
+
+    private void empty(LinearLayout parent, String title, String message) {
+        LinearLayout panel = panel(ui.soft, 17);
+        ui.add(panel, ui.text(title, 18, ui.ink, true), 0);
+        ui.add(panel, ui.text(message, 15, ui.muted, false), 5);
+        ui.add(parent, panel, 10);
+    }
+
+    private static String count(long number, String one, String few, String many) {
+        long tens = number % 100;
+        long last = number % 10;
+        return number + " " + (tens >= 11 && tens <= 14 ? many : last == 1 ? one : last >= 2 && last <= 4 ? few : many);
+    }
+
+    private void boxForm(Inventory.Box previous) {
+        LinearLayout form = ui.column();
+        ui.pad(form, 20, 6);
+        EditText name = ui.field("Например, Зимние вещи", previous == null ? "" : previous.name, Inventory.NAME_LIMIT);
+        EditText place = ui.field("Например, шкаф в прихожей", previous == null ? "" : previous.place, Inventory.PLACE_LIMIT);
+        formField(form, "Название коробки", name);
+        formField(form, "Место хранения", place);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(previous == null ? "Новая коробка" : "Изменить коробку")
+                .setView(scrollable(form)).setNegativeButton("Отмена", null).setPositiveButton("Сохранить", null).create();
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String title = value(name);
+            if (title.isEmpty()) { name.setError("Введите название"); return; }
+            String id = previous == null ? Inventory.newId() : previous.id;
+            String location = value(place);
+            dialog.dismiss();
+            edit(next -> {
+                if (previous == null) next.boxes.add(0, new Inventory.Box(id, title, location));
+                else {
+                    Inventory.Box box = next.find(id);
+                    box.name = title;
+                    box.place = location;
+                }
+            }, () -> showBox(id));
+        });
+    }
+
+    private void beginItem(Inventory.Item item) {
+        itemDraft = new Bundle();
+        if (item != null) {
+            itemDraft.putString("id", item.id);
+            itemDraft.putString("name", item.name);
+            itemDraft.putString("quantity", Integer.toString(item.quantity));
+            itemDraft.putString("originalName", item.name);
+            itemDraft.putInt("originalQuantity", item.quantity);
+            itemDraft.putString("photo", item.photo);
+            itemDraft.putString("original", item.photo);
+        }
+        navigate("item");
+    }
+
+    private void editor() {
+        boolean existing = itemDraft.containsKey("id");
+        layout(existing ? "Изменить предмет" : "Новый предмет", this::cancelItem);
+        itemName = ui.field("Например, настольная лампа", itemDraft.getString("name", ""), Inventory.NAME_LIMIT);
+        itemQuantity = ui.field("1", itemDraft.getString("quantity", "1"), 6);
+        itemQuantity.setInputType(InputType.TYPE_CLASS_NUMBER);
+        formField(body, "Название предмета", itemName);
+        itemQuantity.setGravity(Gravity.CENTER);
+        itemQuantity.setSelectAllOnFocus(true);
+        itemQuantity.setId(View.generateViewId());
+        TextView amount = ui.text("Количество, шт.", 15, ui.ink, true);
+        amount.setLabelFor(itemQuantity.getId());
+        ui.add(body, amount, 16);
+        LinearLayout stepper = ui.row();
+        stepper.addView(ui.iconButton("Уменьшить количество", R.drawable.ic_minus, ui.accent, () -> step(-1)));
+        ui.equal(stepper, itemQuantity, 0);
+        stepper.addView(ui.iconButton("Увеличить количество", R.drawable.ic_plus, ui.accent, () -> step(1)));
+        ui.add(body, stepper, 6);
+        ui.add(body, ui.text("Фотография", 18, ui.ink, true), 23);
+        String photo = itemDraft.getString("photo");
+        if (photo != null) {
+            ImageView image = image(photo, 720, false);
+            LinearLayout.LayoutParams placement = new LinearLayout.LayoutParams(-1, ui.dp(210));
+            placement.topMargin = ui.dp(8);
+            body.addView(image, placement);
+        }
+        LinearLayout photoActions = ui.row();
+        ui.equal(photoActions, ui.action("Галерея", R.drawable.ic_photo, false, () -> openDocument("image/*", PHOTO)), 0);
+        ui.equal(photoActions, ui.action("Камера", R.drawable.ic_camera, false, this::takePhoto), 9);
+        ui.add(body, photoActions, 8);
+        if (photo != null) {
+            ui.add(body, ui.button("Убрать фотографию", false, () -> changePhoto(null)), 7);
+        }
+        actions(null, null, "Сохранить предмет", this::saveItem);
+    }
+
+    private void step(int delta) {
+        try {
+            int amount = Integer.parseInt(value(itemQuantity));
+            itemQuantity.setText(String.valueOf(Math.max(1, Math.min(Inventory.QUANTITY_LIMIT, amount + delta))));
+        } catch (NumberFormatException ignored) {
+            itemQuantity.setText("1");
+        }
+        itemQuantity.setSelection(itemQuantity.length());
+    }
+
+    private void formField(LinearLayout form, String label, EditText input) {
+        TextView caption = ui.text(label, 15, ui.ink, true);
+        input.setId(View.generateViewId());
+        caption.setLabelFor(input.getId());
+        ui.add(form, caption, 10);
+        ui.add(form, input, 5);
+    }
+
+    private ImageView image(String id, int preferred, boolean thumb) {
+        ImageView view = new ImageView(this);
+        view.setBackground(ui.shape(ui.soft, 11));
+        view.setClipToOutline(true);
+        view.setScaleType(thumb ? ImageView.ScaleType.CENTER_CROP : ImageView.ScaleType.FIT_CENTER);
+        view.setContentDescription("Фотография предмета");
+        String path = files.photo(id).getPath();
+        BitmapFactory.Options size = new BitmapFactory.Options();
+        size.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(path, size);
+        BitmapFactory.Options sample = new BitmapFactory.Options();
+        sample.inSampleSize = 1;
+        while (Math.max(size.outWidth, size.outHeight) / sample.inSampleSize > preferred * 2) sample.inSampleSize *= 2;
+        view.setImageBitmap(BitmapFactory.decodeFile(path, sample));
+        return view;
+    }
+
+    private void snapshotDraft() {
+        if (itemDraft != null && itemName != null && itemQuantity != null) {
+            itemDraft.putString("name", value(itemName));
+            itemDraft.putString("quantity", value(itemQuantity));
+        }
+    }
+
+    private void changePhoto(String photo) {
+        snapshotDraft();
+        clearDraftPhoto();
+        itemDraft.putString("photo", photo);
+        render();
+    }
+
+    private void clearDraftPhoto() {
+        String photo = itemDraft.getString("photo");
+        if (photo != null && !photo.equals(itemDraft.getString("original"))) files.photo(photo).delete();
+    }
+
+    private void cancelItem() {
+        if (itemDraft != null) clearDraftPhoto();
+        itemDraft = null;
+        navigate("box");
+    }
+
+    private void saveItem() {
+        snapshotDraft();
+        String name = itemDraft.getString("name");
+        if (name.isEmpty()) { itemName.setError("Введите название"); return; }
+        int quantity = quantity(itemQuantity, Inventory.QUANTITY_LIMIT);
+        if (quantity == 0) return;
+        String id = itemDraft.getString("id");
+        String photo = itemDraft.getString("photo");
+        String oldName = itemDraft.getString("originalName");
+        String oldPhoto = itemDraft.getString("original");
+        int delta = quantity - itemDraft.getInt("originalQuantity", 0);
+        edit(next -> {
+            Inventory.Box box = next.find(boxId);
+            Inventory.Item current = box.find(id);
+            if (current == null) {
+                if (delta > 0) box.items.add(0, new Inventory.Item(id == null ? Inventory.newId() : id, name, delta, photo));
+                return;
+            }
+            int revised = Math.min(Inventory.QUANTITY_LIMIT, current.quantity + delta);
+            int index = box.items.indexOf(current);
+            if (revised <= 0) box.items.remove(index);
+            else box.items.set(index, new Inventory.Item(id, name.equals(oldName) ? current.name : name, revised,
+                    java.util.Objects.equals(photo, oldPhoto) ? current.photo : photo));
+        }, () -> {
+            if (id == null) detailY = 0;
+            itemDraft = null;
+            navigate("box");
+        });
+    }
+
+    private void changeUnits(Inventory.Box box, Inventory.Item item, boolean add) {
+        int maximum = add ? Inventory.QUANTITY_LIMIT - item.quantity : item.quantity;
+        if (maximum < 1) { notice("Достигнут предел количества."); return; }
+        LinearLayout form = ui.column();
+        ui.pad(form, 20, 6);
+        EditText amount = ui.field("Количество", "1", 6);
+        amount.setInputType(InputType.TYPE_CLASS_NUMBER);
+        amount.setSelectAllOnFocus(true);
+        String action = add ? "Пополнить" : "Извлечь";
+        formField(form, (add ? "Сколько добавить?" : "Сколько извлечь?") + " В коробке " + item.quantity + " шт.", amount);
+        if (!add && maximum > 1)
+            ui.add(form, ui.button("Выбрать всё", false, () -> amount.setText(String.valueOf(maximum))), 8);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(item.name).setView(scrollable(form))
+                .setNegativeButton("Отмена", null).setPositiveButton(action, null).create();
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            int count = quantity(amount, maximum);
+            if (count == 0) return;
+            dialog.dismiss();
+            edit(next -> {
+                Inventory.Box target = next.find(box.id);
+                Inventory.Item old = target.find(item.id);
+                if (old == null) return;
+                int index = target.items.indexOf(old);
+                int revised = Math.min(Inventory.QUANTITY_LIMIT, old.quantity + (add ? count : -count));
+                if (revised <= 0) target.items.remove(index);
+                else target.items.set(index, new Inventory.Item(old.id, old.name, revised, old.photo));
+            }, () -> showBox(box.id));
+        });
+    }
+
+    private ScrollView scrollable(View form) {
+        ScrollView container = new ScrollView(this);
+        container.addView(form);
+        return container;
+    }
+
+    private int quantity(EditText field, int maximum) {
+        try {
+            int number = Integer.parseInt(value(field));
+            if (number >= 1 && number <= maximum) return number;
+        } catch (NumberFormatException ignored) { }
+        field.setError("Введите число от 1 до " + maximum);
+        return 0;
+    }
+
+    private void edit(Consumer<Inventory> change, Runnable after) {
+        hideKeyboard();
+        work("Сохраняем…", "Не удалось сохранить изменения", () -> sync.edit(change),
+                changed -> { inventory = changed; shownRevision = sync.revision(); after.run(); });
+    }
+
+    private void label(Inventory.Box box) {
+        layout("QR-этикетка", () -> navigate("box"));
+        LinearLayout card = panel(Color.WHITE, 22);
+        TextView name = ui.text(box.name, 23, 0xFF242239, true);
+        name.setGravity(Gravity.CENTER);
+        ui.add(card, name, 0);
+        ImageView code = new ImageView(this);
+        code.setImageBitmap(BoxQr.bitmap(box.id));
+        code.setContentDescription("QR-код коробки " + box.name);
+        code.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        LinearLayout.LayoutParams placement = new LinearLayout.LayoutParams(-1, ui.dp(240));
+        card.addView(code, placement);
+        TextView id = ui.text(box.id, 13, 0xFF625E76, false);
+        id.setGravity(Gravity.CENTER);
+        id.setTextIsSelectable(true);
+        ui.add(card, id, 0);
+        ui.add(body, card, 3);
+        ui.add(body, ui.action("Копировать ID", R.drawable.ic_copy, false, () -> copyId(box)), 12);
+        ui.add(body, ui.text("Приклейте этикетку к коробке и откройте её содержимое встроенным сканером.", 15, ui.muted, false), 12);
+        actions("Сохранить PDF", () -> {
+            exportBoxId = box.id;
+            createDocument("application/pdf", "Box-" + box.id.substring(0, 8) + ".pdf", PDF);
+        }, "Печать", () -> {
+            try {
+                getSystemService(PrintManager.class).print("Этикетка " + box.name, BoxQr.printer(this, box),
+                        new PrintAttributes.Builder().setMediaSize(PrintAttributes.MediaSize.ISO_A4).build());
+            } catch (RuntimeException error) { notice("Печать недоступна на этом устройстве."); }
+        });
+    }
+
+    private String syncMessage() {
+        String current = sync.status();
+        if (!current.isEmpty()) return current;
+        if (sync.lastSync() == 0) return "Ожидаем первую синхронизацию";
+        String time = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT,
+                java.text.DateFormat.SHORT, russian).format(new Date(sync.lastSync()));
+        return "Последняя синхронизация: " + time;
+    }
+
+    private void cloud() {
+        layout("Синхронизация", () -> navigate(cloudParent));
+        if (sync.connected()) {
+            LinearLayout status = panel(ui.soft, 18);
+            ui.add(status, ui.text(sync.accountLabel(), 17, ui.ink, true), 0);
+            syncStatus = ui.text(syncMessage(), 14, ui.muted, false);
+            ui.add(status, syncStatus, 5);
+            ui.add(status, ui.button("Синхронизировать сейчас", true,
+                    () -> work("Синхронизация…", "Не удалось связаться с хранилищем",
+                            () -> { sync.refresh(true); return sync.load(); }, this::reloaded)), 11);
+            ui.add(status, ui.button("Отключить", false, () ->
+                    new AlertDialog.Builder(this).setTitle("Отключить синхронизацию?")
+                            .setMessage("Коробки останутся доступны на этом телефоне.")
+                            .setNegativeButton("Отмена", null).setPositiveButton("Отключить", (dialog, button) ->
+                                    work("Отключаем…", "Не удалось отключить синхронизацию",
+                                            () -> { sync.disconnect(); return true; }, done -> render())).show()), 7);
+            ui.add(body, status, 5);
+        }
+        ui.add(body, ui.text(sync.connected() ? "Сменить хранилище" : "Подключить базу", 20, ui.ink, true), 14);
+        option("Локальная сеть (Mesh)", "Обмен по общей фразе в одной сети Wi-Fi", R.drawable.ic_mesh,
+                () -> { if (sync.hasMeshCatalog()) meshForm(); else confirmConnection(this::meshForm); });
+        option("Google Диск", "Один аккаунт Google на всех устройствах", R.drawable.ic_cloud,
+                () -> confirmConnection(this::googleConnect));
+        option("ONLYOFFICE DocSpace", "Общая папка на вашем портале", R.drawable.ic_folder,
+                () -> confirmConnection(() -> docSyncForm(false)));
+        option("Резервные копии", "Сохранить архив с фотографиями", R.drawable.ic_archive, () -> navigate("backups"));
+    }
+
+    private void confirmConnection(Runnable action) {
+        if (inventory.boxes.isEmpty() && !sync.showingMeshCatalog() && !sync.hasJournal()) { action.run(); return; }
+        String message = sync.showingMeshCatalog()
+                ? "В выбранное облако попадут прежние данные телефона и подключённых ранее облаков. "
+                    + "Данные Mesh останутся отдельно. Чтобы вернуться к ним, введите фразу сети."
+                : "В выбранную базу попадут данные телефона и подключённых ранее облаков. "
+                    + "Коробки из общей базы появятся на телефоне.";
+        new AlertDialog.Builder(this).setTitle("Объединить данные?")
+                .setMessage(message)
+                .setNegativeButton("Отмена", null).setPositiveButton("Подключить", (dialog, button) -> action.run()).show();
+    }
+
+    private void meshForm() {
+        LinearLayout form = ui.column();
+        ui.pad(form, 20, 6);
+        EditText phrase = ui.field("Любая общая фраза", "", 256);
+        phrase.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        phrase.setSaveEnabled(false);
+        phrase.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        ui.add(form, ui.text("Подключите устройства к одной локальной сети и введите на каждом ту же фразу.",
+                15, ui.muted, false), 4);
+        formField(form, "Фраза сети", phrase);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Локальная сеть (Mesh)").setView(scrollable(form))
+                .setPositiveButton("Подключить", null).setNegativeButton("Отмена", null).create();
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String secret;
+            try { secret = MeshProtocol.phrase(phrase.getText().toString()); }
+            catch (IllegalArgumentException invalid) { phrase.setError(invalid.getMessage()); return; }
+            phrase.setText("");
+            dialog.dismiss();
+            work("Подключаем локальную сеть…", "Не удалось запустить локальный обмен",
+                    () -> { sync.connectMesh(secret); return sync.load(); }, this::reloaded);
+        });
+    }
+
+    private void googleConnect() {
+        Identity.getAuthorizationClient(this).authorize(SyncController.googleRequest(""))
+                .addOnSuccessListener(this, result -> {
+                    if (!result.hasResolution()) { googleAuthorized(result); return; }
+                    try {
+                        startIntentSenderForResult(result.getPendingIntent().getIntentSender(), GOOGLE_AUTH, null, 0, 0, 0);
+                    } catch (Exception error) { notice("Не удалось открыть вход в Google."); }
+                }).addOnFailureListener(this, error -> notice("Вход в Google недоступен. Проверьте Google Play Services и настройку OAuth."));
+    }
+
+    private void googleAuthorized(AuthorizationResult result) {
+        String token = result.getAccessToken();
+        if (token == null) { notice("Google не предоставил доступ к Диску."); return; }
+        work("Подключаем Google Диск…", "Не удалось подключить Google Диск",
+                () -> { sync.connectDrive(token); return sync.load(); }, this::reloaded);
+    }
+
+    private void docSyncForm(boolean byToken) {
+        LinearLayout form = ui.column();
+        ui.pad(form, 20, 6);
+        EditText portal = ui.field("https://имя.onlyoffice.com", sync.portal(), 240);
+        EditText folder = ui.field("ID общей папки", sync.pendingFolder(), 10);
+        portal.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        folder.setInputType(InputType.TYPE_CLASS_NUMBER);
+        formField(form, "Адрес портала", portal);
+        formField(form, "ID папки", folder);
+        EditText login = ui.field("Имя пользователя или почта", "", 200);
+        EditText token = ui.field(byToken ? "Токен доступа" : "Пароль", "", 8192);
+        EditText code = ui.field("Код подтверждения, если требуется", "", 12);
+        token.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        token.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        token.setSaveEnabled(false);
+        if (!byToken) {
+            login.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+            code.setInputType(InputType.TYPE_CLASS_NUMBER);
+            formField(form, "Почта аккаунта", login);
+        }
+        formField(form, byToken ? "Токен доступа OAuth" : "Пароль", token);
+        if (!byToken) formField(form, "Код подтверждения", code);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(form);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Подключить DocSpace").setView(scroll)
+                .setPositiveButton("Подключить", null).setNegativeButton("Отмена", null)
+                .setNeutralButton(byToken ? "Вход по паролю" : "Вход по токену", (current, button) -> docSyncForm(!byToken))
+                .create();
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String host = value(portal);
+            String folderId = value(folder);
+            String user = value(login);
+            String secret = token.getText().toString();
+            String verification = value(code);
+            try {
+                CloudStorage.Portal.portalAddress(host);
+                DocSpace.numericId(folderId);
+            } catch (IllegalArgumentException error) { notice("Укажите HTTPS-адрес портала и числовой ID папки."); return; }
+            if (secret.isEmpty() || (!byToken && user.isEmpty())) { notice("Укажите данные для входа."); return; }
+            token.setText("");
+            dialog.dismiss();
+            work("Подключаем DocSpace…", "Не удалось подключить DocSpace", () -> {
+                String authorization = byToken ? "Bearer " + secret.trim() : CloudStorage.Portal.signIn(host, user, secret, verification);
+                sync.connectPortal(host, folderId, authorization);
+                return sync.load();
+            }, this::reloaded);
+        });
+    }
+
+    private void reloaded(Inventory latest) {
+        inventory = latest;
+        shownRevision = sync.revision();
+        render();
+    }
+
+    private void backups() {
+        layout("Резервные копии", () -> navigate(backupParent));
+        ui.add(body, ui.text("Копия включает все коробки, предметы, фотографии и ID.", 16, ui.muted, false), 2);
+
+        LinearLayout drive = panel(ui.surface, 18);
+        ui.add(drive, ui.text("Google Диск", 21, ui.ink, true), 0);
+        ui.add(drive, ui.text("Выберите Диск в списке папок или отправьте ZIP через приложение Google Диск.",
+                15, ui.muted, false), 5);
+        ui.add(drive, ui.button("Сохранить ZIP через Файлы", true,
+                () -> createDocument(InventoryFiles.ZIP, backupName(), SAVE_ZIP)), 12);
+        ui.add(drive, ui.button("Отправить ZIP на Google Диск", false, this::sendToDrive), 7);
+        ui.add(body, drive, 13);
+
+        LinearLayout doc = panel(ui.surface, 18);
+        ui.add(doc, ui.text("ONLYOFFICE DocSpace", 21, ui.ink, true), 0);
+        ui.add(doc, ui.text("Загрузите копию на свой портал или восстановите её по ID файла.",
+                15, ui.muted, false), 5);
+        ui.add(doc, ui.button("Загрузить ZIP в DocSpace", true, () -> docForm(false)), 12);
+        if (!sync.hasJournal()) ui.add(doc, ui.button("Восстановить из DocSpace", false, () -> docForm(true)), 7);
+        ui.add(body, doc, 11);
+
+        if (!sync.hasJournal()) ui.add(body, ui.button("Восстановить из ZIP-файла", false, this::pickBackup), 13);
+    }
+
+    private void docForm(boolean restore) {
+        android.content.SharedPreferences prefs = getPreferences(MODE_PRIVATE);
+        String oldPortal = prefs.getString("docPortal", "");
+        LinearLayout form = ui.column();
+        ui.pad(form, 20, 6);
+        EditText portal = ui.field("https://имя.onlyoffice.com", oldPortal, 240);
+        portal.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        EditText token = ui.field("Токен доступа OAuth", "", 8192);
+        token.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        token.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        token.setSaveEnabled(false);
+        String hint = restore ? "ID ZIP-файла" : "ID папки или пустое поле";
+        EditText target = ui.field(hint, restore ? prefs.getString("docFile", "") : prefs.getString("docFolder", ""), 10);
+        target.setInputType(InputType.TYPE_CLASS_NUMBER);
+        formField(form, "Адрес портала", portal);
+        formField(form, "Токен доступа", token);
+        formField(form, restore ? "Файл архива" : "Папка в DocSpace", target);
+        if (!restore) ui.add(form, ui.text("Пустое поле сохранит копию в «Моих документах».", 13, ui.muted, false), 6);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(form);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(restore ? "Копия из DocSpace" : "Копия в DocSpace")
+                .setView(scroll).setPositiveButton(restore ? "Далее" : "Загрузить", null)
+                .setNegativeButton("Отмена", null).create();
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String host = value(portal);
+            String id = value(target);
+            DocSpace client;
+            try {
+                client = new DocSpace(host, value(token));
+                if (restore || !id.isEmpty()) DocSpace.numericId(id);
+            } catch (IllegalArgumentException error) {
+                notice("Укажите HTTPS-адрес, токен и корректный ID.");
+                return;
+            }
+            token.setText("");
+            dialog.dismiss();
+            if (restore) confirmRestore(() -> work("Восстанавливаем…", "Не удалось восстановить из DocSpace",
+                    () -> client.restore(id, files), result -> {
+                        android.content.SharedPreferences.Editor settings = prefs.edit().putString("docPortal", host).putString("docFile", id);
+                        if (!oldPortal.equals(host)) settings.remove("docFolder");
+                        settings.apply();
+                        restored(result);
+                    }));
+            else work("Загружаем в DocSpace…", "Не удалось загрузить копию в DocSpace", () -> {
+                File archive = backupFile();
+                try { return client.upload(archive, id); }
+                finally { archive.delete(); }
+            }, fileId -> {
+                prefs.edit().putString("docPortal", host).putString("docFolder", id).putString("docFile", fileId).apply();
+                new AlertDialog.Builder(this).setTitle("Копия сохранена в DocSpace")
+                        .setMessage("ID файла: " + fileId)
+                        .setPositiveButton("Готово", null)
+                        .setNeutralButton("Копировать ID", (result, which) -> getSystemService(ClipboardManager.class)
+                                .setPrimaryClip(ClipData.newPlainText("ID файла DocSpace", fileId))).show();
+            });
+        });
+    }
+
+    private void sendToDrive() {
+        work("Создаём архив…", "Не удалось собрать архив", this::backupFile, archive -> {
+            Uri uri = BackupShare.uri(archive);
+            Intent send = new Intent(Intent.ACTION_SEND).setType(InventoryFiles.ZIP)
+                    .putExtra(Intent.EXTRA_STREAM, uri)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            send.setClipData(ClipData.newRawUri("Резервная копия", uri));
+            try {
+                startActivity(send.setPackage("com.google.android.apps.docs"));
+            } catch (RuntimeException unavailable) {
+                send.setPackage(null);
+                try {
+                    startActivity(Intent.createChooser(send, "Выберите Google Диск"));
+                } catch (RuntimeException error) {
+                    notice("Приложение Google Диск недоступно. Сохраните ZIP через Файлы.");
+                }
+            }
+        });
+    }
+
+    private String backupName() {
+        String date = new SimpleDateFormat("yyyy-MM-dd'T'HH-mm-ss", Locale.ROOT).format(new Date());
+        return "Boxes-" + date + "-" + Inventory.newId().substring(0, 8) + ".zip";
+    }
+
+    private File backupFile() throws Exception {
+        File[] cache = getCacheDir().listFiles();
+        if (cache != null) {
+            long cutoff = System.currentTimeMillis() - 3L * 24 * 60 * 60 * 1000;
+            for (File file : cache) {
+                if ((file.getName().startsWith("Boxes-") || file.getName().startsWith("capture-"))
+                        && file.lastModified() < cutoff) file.delete();
+            }
+        }
+        File archive = new File(getCacheDir(), backupName());
+        files.writeBackup(inventory, archive);
+        return archive;
+    }
+
+    private void takePhoto() {
+        snapshotDraft();
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.CAMERA}, CAPTURE);
+            return;
+        }
+        File picture = new File(getCacheDir(), "capture-" + Inventory.newId() + ".jpg");
+        try {
+            if (!picture.createNewFile()) throw new IOException();
+            captureName = picture.getName();
+            Uri uri = BackupShare.uri(picture);
+            Intent capture = new Intent(MediaStore.ACTION_IMAGE_CAPTURE).putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            capture.setClipData(ClipData.newRawUri("Фотография", uri));
+            if (!launch(capture, CAPTURE)) {
+                picture.delete();
+                captureName = null;
+            }
+        } catch (IOException error) { notice("Не удалось создать файл фотографии."); }
+    }
+
+    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] grants) {
+        super.onRequestPermissionsResult(request, permissions, grants);
+        if (request != CAPTURE || itemDraft == null) return;
+        if (grants.length > 0 && grants[0] == PackageManager.PERMISSION_GRANTED) takePhoto();
+        else notice("Разрешите камеру или выберите фотографию из галереи.");
+    }
+
+    private void pickBackup() {
+        openDocument("*/*", IMPORT);
+    }
+
+    private void openDocument(String mime, int request) {
+        snapshotDraft();
+        launch(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(mime)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), request);
+    }
+
+    private void createDocument(String mime, String name, int request) {
+        launch(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(mime)
+                .putExtra(Intent.EXTRA_TITLE, name).addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION), request);
+    }
+
+    private boolean launch(Intent intent, int request) {
+        try {
+            startActivityForResult(intent, request);
+            return true;
+        } catch (RuntimeException unavailable) {
+            notice("На устройстве нет приложения для этого действия.");
+            return false;
+        }
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == CAPTURE) {
+            if (captureName == null) return;
+            File captured = new File(getCacheDir(), captureName);
+            captureName = null;
+            if (result == RESULT_OK && itemDraft != null && captured.length() > 0) {
+                attach(BackupShare.uri(captured), captured);
+            } else {
+                captured.delete();
+                if (result == RESULT_OK) notice("Камера не сохранила фотографию.");
+            }
+            return;
+        }
+        if (result != RESULT_OK || data == null) return;
+        if (request == GOOGLE_AUTH) {
+            try { googleAuthorized(Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(data)); }
+            catch (Exception error) { notice("Не удалось завершить вход в Google."); }
+            return;
+        }
+        if (request == SCAN) {
+            String id = BoxQr.idFromCode(data.getStringExtra(ScannerActivity.CODE));
+            if (id != null && inventory.find(id) != null) {
+                showBox(id);
+                sync.request();
+            } else if (id != null && sync.connected()) {
+                work("Ищем коробку в общей базе…", "Не удалось проверить общую базу", () -> {
+                    sync.refresh(true);
+                    return sync.load();
+                }, updated -> {
+                    inventory = updated;
+                    shownRevision = sync.revision();
+                    if (inventory.find(id) != null) showBox(id);
+                    else missingBox();
+                });
+            } else missingBox();
+            return;
+        }
+        Uri uri = data.getData();
+        if (uri == null) return;
+        switch (request) {
+            case PHOTO: if (itemDraft != null) attach(uri, null); break;
+            case PDF: savePdf(uri); break;
+            case SAVE_ZIP: saveZip(uri); break;
+            case IMPORT: confirmRestore(() -> work("Восстанавливаем…", "Не удалось открыть резервную копию",
+                    () -> sync.restore(getContentResolver().openInputStream(uri)), this::restored)); break;
+            default: break;
+        }
+    }
+
+    private void missingBox() {
+        new AlertDialog.Builder(this).setTitle("Коробка не найдена")
+                .setMessage("Проверьте, что на этом телефоне подключена та же общая база, где создали коробку.")
+                .setPositiveButton("Понятно", null).show();
+    }
+
+    private void attach(Uri uri, File captured) {
+        work("Добавляем фотографию…", "Не удалось открыть фотографию", () -> {
+            try { return files.addPhoto(getContentResolver(), uri); }
+            finally { if (captured != null) captured.delete(); }
+        }, this::changePhoto);
+    }
+
+    private void savePdf(Uri uri) {
+        Inventory.Box box = inventory.find(exportBoxId);
+        exportBoxId = null;
+        if (box == null) return;
+        work("Сохраняем PDF…", "Не удалось сохранить PDF", () -> {
+            try (OutputStream output = destination(uri)) { BoxQr.writePdf(box, output); }
+            return true;
+        }, done -> notice("PDF-этикетка сохранена."));
+    }
+
+    private void saveZip(Uri uri) {
+        work("Сохраняем архив…", "Не удалось сохранить ZIP", () -> {
+            File archive = backupFile();
+            try (FileInputStream input = new FileInputStream(archive); OutputStream output = destination(uri)) {
+                InventoryFiles.transfer(input, output, InventoryFiles.MAX_ARCHIVE + 1024 * 1024);
+            } finally { archive.delete(); }
+            return true;
+        }, done -> notice("Резервная копия сохранена."));
+    }
+
+    private OutputStream destination(Uri uri) throws IOException {
+        OutputStream output = getContentResolver().openOutputStream(uri, "wt");
+        if (output == null) throw new IOException();
+        return output;
+    }
+
+    private void confirmRestore(Runnable action) {
+        new AlertDialog.Builder(this).setTitle("Восстановить резервную копию?")
+                .setMessage("Коробки и фотографии на этом устройстве будут заменены содержимым копии.")
+                .setNegativeButton("Отмена", null).setPositiveButton("Восстановить", (dialog, button) -> action.run()).show();
+    }
+
+    private void restored(Inventory result) {
+        inventory = result;
+        files.sweep(result);
+        boxId = null;
+        search = "";
+        navigate("catalog");
+        notice("Коробки и фотографии восстановлены.");
+    }
+
+    private <T> void work(String progress, String failed, Callable<T> operation, Consumer<T> success) {
+        if (busy) return;
+        hideKeyboard();
+        busy = true;
+        AlertDialog waiting = new AlertDialog.Builder(this).setMessage(progress).setCancelable(false).show();
+        IO.execute(() -> {
+            try {
+                T result = operation.call();
+                runOnUiThread(() -> {
+                    if (isDestroyed() || isFinishing()) return;
+                    waiting.dismiss();
+                    busy = false;
+                    success.accept(result);
+                });
+            } catch (Exception error) {
+                runOnUiThread(() -> {
+                    if (isDestroyed() || isFinishing()) return;
+                    waiting.dismiss();
+                    busy = false;
+                    String message = error.getMessage();
+                    boolean docError = message != null && (message.startsWith("DocSpace ответил HTTP ")
+                            || message.equals("Проверьте токен и права доступа к DocSpace")
+                            || message.equals("Подтвердите вход в DocSpace или подключитесь токеном"));
+                    String feedback = error instanceof CloudStorage.HttpError
+                            ? " Проверьте доступ к хранилищу. " + message + "." : docError ? " " + message : "";
+                    notice(failed + "." + feedback);
+                });
+            }
+        });
+    }
+
+    private static String value(EditText input) { return input.getText().toString().trim(); }
+    private void notice(String message) { Toast.makeText(this, message, Toast.LENGTH_LONG).show(); }
+    private void hideKeyboard() {
+        View focus = getCurrentFocus();
+        if (focus != null) getSystemService(InputMethodManager.class).hideSoftInputFromWindow(focus.getWindowToken(), 0);
+    }
+}

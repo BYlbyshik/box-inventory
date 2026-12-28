@@ -3,6 +3,7 @@ namespace BoxInventory.Windows;
 internal sealed class CatalogWindow : Form
 {
     private readonly CancellationTokenSource _stop = new();
+    private CancellationTokenSource? _refresh;
     private readonly System.Windows.Forms.Timer _poll = new() { Interval = 20_000 };
     private readonly ToolTip _tip = new() { ShowAlways = true };
     private readonly TextBox _search = new() { BorderStyle = BorderStyle.None, AccessibleName = "Поиск по каталогу" };
@@ -33,6 +34,7 @@ internal sealed class CatalogWindow : Form
     private readonly DeskButton _sync = new("Обновить", Glyph.Refresh);
     private readonly DeskButton _account = new("Подключить базу", Glyph.Cloud);
     private readonly DeskButton _settings = new("Настройки", Glyph.Settings);
+    private readonly AppUpdates _updates = new();
     private readonly DeskButton _copy = new("", Glyph.Copy, compact: true) { AccessibleName = "Копировать ID коробки" };
     private readonly DeskButton _sort = new("", Glyph.Sort, compact: true) { AccessibleName = "Сортировка коробок" };
     private readonly DeskButton _zoom = new("", Glyph.Expand, compact: true) { AccessibleName = "Увеличить фото" };
@@ -54,7 +56,8 @@ internal sealed class CatalogWindow : Form
     private CloudStorage? _cloud;
     private MeshNode? _mesh;
     private Catalog? _catalog;
-    private bool _busy, _online, _updatingList, _updatingItems;
+    private bool _busy, _online;
+    private string? _displayedPhoto;
     private enum Order { Recent, Name, Place }
     private Order _order;
     private int _width = 58, _height = 40;
@@ -109,10 +112,13 @@ internal sealed class CatalogWindow : Form
         _zoom.Click += (_, _) => ZoomPhoto();
         _qr.Click += (_, _) => PrintLabel();
         _search.TextChanged += (_, _) => ShowBoxes();
-        _boxList.SelectedIndexChanged += (_, _) => { if (!_updatingList) ShowBox(); };
-        _items.SelectedIndexChanged += (_, _) => { if (!_updatingItems) ShowPhoto(); };
+        _boxList.SelectedIndexChanged += (_, _) => { if (!_boxList.ReplacingRows) ShowBox(); };
+        _items.SelectedIndexChanged += (_, _) => { if (!_items.ReplacingRows) ShowPhoto(); };
         _account.Click += (_, _) => ChooseAccount(_account);
-        _settings.Click += (_, _) => ChangeTheme();
+        _settings.Click += (_, _) => ChangeSettings();
+        _updates.Changed += ShowUpdateHint;
+        ShowUpdateHint();
+        Shown += async (_, _) => await _updates.CheckAsync(manual: false, _stop.Token);
         _sync.Click += async (_, _) =>
         {
             if (_mesh != null) SetStatus("Ищем устройства с той же фразой…");
@@ -150,7 +156,7 @@ internal sealed class CatalogWindow : Form
                 _tip.Show("Буфер обмена занят", _copy, 0, _copy.Height + 4, 1400);
             }
         };
-        _poll.Tick += async (_, _) => await RefreshAsync();
+        _poll.Tick += async (_, _) => await RefreshAsync(background: true);
         Shown += async (_, _) =>
         {
             DesktopTheme.ApplyTitleBar(this, _palette);
@@ -486,16 +492,31 @@ internal sealed class CatalogWindow : Form
         new() { Text = text, Font = font, Dock = DockStyle.Fill, AutoEllipsis = true, Margin = Padding.Empty,
             TextAlign = ContentAlignment.MiddleLeft, Tag = tone, UseMnemonic = false };
 
-    private void ChangeTheme()
+    private void ShowUpdateHint()
     {
-        using var settings = new AppearanceDialog(_mode);
+        string hint = _updates.Available is { } version
+            ? $"Доступна версия {version}. Откройте настройки, чтобы скачать обновление."
+            : $"Настройки  ·  Версия {AppUpdates.Installed}";
+        _settings.Chosen = _updates.Available != null;
+        _settings.AccessibleDescription = hint;
+        _tip.SetToolTip(_settings, hint);
+    }
+
+    private void ChangeSettings()
+    {
+        using var settings = new AppearanceDialog(_mode, _updates, _stop.Token);
         if (settings.ShowDialog(this) != DialogResult.OK) return;
         _mode = settings.SelectedMode;
-        ApplyTheme(force: true);
-        try { ThemeSettings.Save(_mode); }
+        ApplyTheme();
+        try
+        {
+            _updates.SetAutomatic(settings.AutomaticUpdates);
+            ThemeSettings.Save(_mode);
+        }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            SetStatus("Тема применена. Не удалось сохранить настройку.");
+            MessageBox.Show(this, "Не удалось сохранить настройки. Проверьте права на запись в профиле Windows.",
+                "Настройки", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }
 
@@ -590,6 +611,7 @@ internal sealed class CatalogWindow : Form
             mesh = new MeshNode(login.Token!, catalog, successful => MeshFinished(mesh!, catalog, successful));
         else cloud = CloudStorage.From(login);
         if (save) login.Save();
+        CancelRefresh();
         _portalIssue = null;
         _details.Visible = false;
         _mesh?.Dispose();
@@ -608,8 +630,8 @@ internal sealed class CatalogWindow : Form
             SetStatus("Ищем устройства с той же фразой");
             _mesh.Start();
         }
-        _search.Clear();
-        ShowBoxes();
+        if (_search.TextLength > 0) _search.Clear();
+        else ShowBoxes();
     }
 
     private void ConnectMesh()
@@ -684,6 +706,7 @@ internal sealed class CatalogWindow : Form
             menu.Items.Add("Отключить", null, (_, _) =>
             {
                 CloudLogin.Clear();
+                CancelRefresh();
                 _mesh?.Dispose();
                 _mesh = null;
                 _login = null;
@@ -694,8 +717,8 @@ internal sealed class CatalogWindow : Form
                 _account.Text = "Подключить базу";
                 SetStatus("Синхронизация отключена");
                 _lastUpdated.Text = "";
-                _search.Clear();
-                ShowBoxes();
+                if (_search.TextLength > 0) _search.Clear();
+                else ShowBoxes();
             });
         }
         ShowMenu(menu, anchor);
@@ -731,7 +754,13 @@ internal sealed class CatalogWindow : Form
         if (!IsDisposed && connected) await RefreshAsync();
     }
 
-    private async Task RefreshAsync()
+    private void CancelRefresh()
+    {
+        _refresh?.Cancel();
+        _refresh = null;
+    }
+
+    private async Task RefreshAsync(bool background = false)
     {
         if (_mesh != null)
         {
@@ -739,26 +768,30 @@ internal sealed class CatalogWindow : Form
             return;
         }
         if (_busy || _catalog == null || _cloud == null || IsDisposed) return;
+        // Polls must not toggle buttons, move keyboard focus or replace a meaningful status.
+        if (!background && _portalIssue == null) SetStatus("Синхронизация…");
+        if (_refresh != null) return;
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+        _refresh = request;
         Catalog catalog = _catalog;
         CloudStorage cloud = _cloud;
-        Busy(true, _portalIssue == null ? "Синхронизация…" : null);
         try
         {
-            var boxes = await Task.Run(() => catalog.Pull(cloud, _stop.Token), _stop.Token);
-            if (IsDisposed) return;
+            var boxes = await Task.Run(() => catalog.Pull(cloud, request.Token), request.Token);
+            if (IsDisposed || request.IsCancellationRequested) return;
             bool updateView = !ReferenceEquals(_boxes, boxes) || (_portalIssue != null && _boxes.Count == 0);
             string provider = _login?.Mode == "google" ? "Google Диск" : "DocSpace";
             SetStatus($"{provider}   ·   Просмотр и печать   ·   {_login?.Account}", online: true);
-            if (updateView) { _boxes = boxes; ShowBoxes(); }
+            if (updateView) { _boxes = boxes; ShowBoxes(keepPosition: true); }
             _lastUpdated.Text = $"Обновлено в {DateTime.Now:HH:mm}";
         }
-        catch (Exception error) when (cloud is PortalCloud)
+        catch (Exception error)
         {
-            if (!IsDisposed && !_stop.IsCancellationRequested)
-                ShowPortalIssue(PortalIssue.From(error, PortalStep.Local));
+            if (IsDisposed || request.IsCancellationRequested) return;
+            if (cloud is PortalCloud) ShowPortalIssue(PortalIssue.From(error, PortalStep.Local));
+            else SetStatus("Показана последняя копия. " + Explain(error));
         }
-        catch (Exception error) { if (!IsDisposed) SetStatus("Показана последняя копия. " + Explain(error)); }
-        finally { if (!IsDisposed) Busy(false); }
+        finally { if (ReferenceEquals(_refresh, request)) _refresh = null; }
     }
 
     internal static string Explain(Exception error) => error switch
@@ -774,6 +807,7 @@ internal sealed class CatalogWindow : Form
 
     private void SetStatus(string message, bool online = false)
     {
+        if (_portalIssue == null && _online == online && _status.Text == message) return;
         _portalIssue = null;
         _details.Visible = false;
         _online = online;
@@ -784,11 +818,14 @@ internal sealed class CatalogWindow : Form
 
     private void ShowPortalIssue(PortalIssue issue)
     {
-        SetStatus($"DocSpace   ·   {issue.Title}" + (issue.Status is { } code ? $"   ·   HTTP {(int)code}" : ""));
+        if (_portalIssue?.Stage == issue.Stage && _portalIssue.Message == issue.Message) return;
+        _online = false;
+        _dot.ForeColor = _palette.Muted;
+        _status.Text = $"DocSpace   ·   {issue.Title}" + (issue.Status is { } code ? $"   ·   HTTP {(int)code}" : "");
         _portalIssue = issue;
         _details.Visible = true;
         _tip.SetToolTip(_status, $"{issue.Stage}\n{issue.Message}");
-        if (_boxes.Count == 0) ShowBoxes();
+        if (_boxes.Count == 0 && _search.TextLength == 0) ShowBoxes(keepPosition: true);
     }
 
     private void Busy(bool busy, string? message = null)
@@ -803,7 +840,7 @@ internal sealed class CatalogWindow : Form
         if (message != null) SetStatus(message);
     }
 
-    private void ShowBoxes()
+    private void ShowBoxes(bool keepPosition = false)
     {
         bool welcome = _catalog == null && _boxes.Count == 0;
         _welcome.Visible = welcome;
@@ -813,10 +850,7 @@ internal sealed class CatalogWindow : Form
         if (query.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && Guid.TryParse(query[prefix.Length..], out var code))
             query = code.ToString();
         _items.Query = query;
-        string? selected = (_boxList.SelectedItem as BoxRow)?.Box.Id;
-        _updatingList = true;
-        _boxList.BeginUpdate();
-        _boxList.Items.Clear();
+        string? selected = SelectedBox?.Id;
         IEnumerable<Box> ordered = _order switch
         {
             Order.Name => _boxes.OrderBy(box => box.Name, StringComparer.CurrentCultureIgnoreCase),
@@ -824,20 +858,14 @@ internal sealed class CatalogWindow : Form
                 StringComparer.CurrentCultureIgnoreCase).ThenBy(box => box.Name, StringComparer.CurrentCultureIgnoreCase),
             _ => _boxes
         };
-        foreach (Box box in ordered)
-        {
-            if (query.Length == 0 || (box.Name + " " + box.Place + " " + box.Id).Contains(query, StringComparison.CurrentCultureIgnoreCase)
+        var rows = ordered.Where(box => query.Length == 0 ||
+                (box.Name + " " + box.Place + " " + box.Id).Contains(query, StringComparison.CurrentCultureIgnoreCase)
                 || box.Items.Any(item => item.Name.Contains(query, StringComparison.CurrentCultureIgnoreCase)))
-                _boxList.Items.Add(new BoxRow(box));
-        }
-        for (int i = 0; i < _boxList.Items.Count; i++)
-        {
-            if (((BoxRow)_boxList.Items[i]).Box.Id == selected) { _boxList.SelectedIndex = i; break; }
-        }
-        if (_boxList.SelectedIndex < 0 && _boxList.Items.Count > 0) _boxList.SelectedIndex = 0;
-        _boxList.EndUpdate();
-        _boxList.UpdateViewport();
-        _updatingList = false;
+            .Select(box => new BoxRow(box)).ToArray();
+        int index = Array.FindIndex(rows, row => row.Box.Id == selected);
+        if (index < 0 && rows.Length > 0)
+            index = keepPosition ? Math.Clamp(_boxList.SelectedIndex, 0, rows.Length - 1) : 0;
+        _boxList.ReplaceRows(rows, index, keepPosition, row => row.Box.Id);
         _catalogCount.Text = query.Length == 0 ? _boxes.Count.ToString() : $"{_boxList.Items.Count} / {_boxes.Count}";
         _noBoxes.Text = query.Length != 0 ? "Ничего не найдено" :
             _portalIssue == null ? "Пока нет коробок" : "Список недоступен";
@@ -845,10 +873,10 @@ internal sealed class CatalogWindow : Form
         _boxList.Parent!.Visible = hasBoxes;
         _noBoxes.Visible = !hasBoxes;
         _newBox.Visible = _mesh != null;
-        ShowBox();
+        ShowBox(keepPosition && SelectedBox?.Id == selected);
     }
 
-    private void ShowBox()
+    private void ShowBox(bool keepPosition = false)
     {
         Box? box = SelectedBox;
         _detail.Visible = box != null;
@@ -880,38 +908,34 @@ internal sealed class CatalogWindow : Form
         _tip.SetToolTip(_id, box?.Id ?? "");
         _print.Enabled = box != null;
         _editBox.Visible = _addItem.Visible = _editItem.Visible = _mesh != null;
-        string? selected = (_items.SelectedItem as ItemRow)?.Item.Id;
-        _updatingItems = true;
-        _items.BeginUpdate();
-        _items.Items.Clear();
-        if (box != null)
+        string? selected = SelectedItem?.Id;
+        var rows = box?.Items.Select(item => new ItemRow(item)).ToArray() ?? [];
+        int index = Array.FindIndex(rows, row => row.Item.Id == selected);
+        if (rows.Length > 0)
         {
-            foreach (Item item in box.Items)
-                _items.Items.Add(new ItemRow(item));
-            int index = box.Items.FindIndex(item => item.Id == selected);
-            if (_items.Query.Length > 0)
+            if (_items.Query.Length > 0 && (!keepPosition || index < 0))
             {
-                bool Match(Item item) => item.Name.Contains(_items.Query, StringComparison.CurrentCultureIgnoreCase);
-                int match = box.Items.FindIndex(Match);
-                if (match >= 0 && (index < 0 || !Match(box.Items[index]))) index = match;
+                bool Match(ItemRow row) => row.Item.Name.Contains(_items.Query, StringComparison.CurrentCultureIgnoreCase);
+                int match = Array.FindIndex(rows, Match);
+                if (match >= 0 && (index < 0 || !Match(rows[index]))) index = match;
             }
-            if (box.Items.Count > 0) _items.SelectedIndex = Math.Max(0, index);
+            if (index < 0) index = keepPosition ? Math.Clamp(_items.SelectedIndex, 0, rows.Length - 1) : 0;
         }
-        _items.EndUpdate();
-        _items.UpdateViewport();
-        _updatingItems = false;
+        _items.ReplaceRows(rows, index, keepPosition, row => row.Item.Id);
         int count = _items.Items.Count;
         _itemsCount.Text = $"Предметы   ·   {count} поз.";
         _items.Parent!.Visible = count > 0;
         _noItems.Visible = count == 0;
         _noItems.Text = _mesh == null ? "Коробка пока пуста" : "Добавьте первый предмет";
-        ShowPhoto();
+        ShowPhoto(keepPosition);
     }
 
-    private void ShowPhoto()
+    private void ShowPhoto(bool keepPosition = false)
     {
         Item? item = SelectedItem;
         _editItem.Enabled = !_busy && item != null;
+        _photoName.Text = item?.Name ?? "";
+        if (keepPosition && _photo.Image != null && _displayedPhoto == item?.Photo) return;
         Image? old = _photo.Image;
         Image? photo = null;
         if (item?.Photo != null)
@@ -920,12 +944,12 @@ internal sealed class CatalogWindow : Form
             catch (ArgumentException) { }
             catch (IOException) { }
         }
+        _displayedPhoto = item?.Photo;
         _photo.Image = photo;
         old?.Dispose();
         _zoom.Visible = _photo.Visible = photo != null;
         _photoEmptyPanel.Visible = photo == null;
         _photoEmpty.Text = item == null ? "Выберите предмет" : photo == null && item.Photo != null ? "Фото недоступно" : "Фото не прикреплено";
-        _photoName.Text = item?.Name ?? "";
     }
 
     private Box? SelectedBox => (_boxList.SelectedItem as BoxRow)?.Box;
@@ -964,7 +988,7 @@ internal sealed class CatalogWindow : Form
         var boxes = catalog.Read();
         if (ReferenceEquals(_boxes, boxes)) return;
         _boxes = boxes;
-        ShowBoxes();
+        ShowBoxes(keepPosition: true);
     }
 
     private async Task EditBoxAsync(Box? previous)

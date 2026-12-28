@@ -24,6 +24,19 @@ internal static class Artwork
     internal const TextFormatFlags Line = TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis
         | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.PreserveGraphicsClipping;
 
+    // Flat WinForms buttons can skip the transparent background pass during WM_PAINT.
+    // Always initialize the buffer, including the pixels outside the rounded border.
+    internal static void ButtonBackground(Graphics canvas, Button button, Palette palette)
+    {
+        for (var parent = button.Parent; parent != null; parent = parent.Parent)
+            if (parent is SurfacePanel panel)
+            {
+                canvas.Clear(panel.FillColor);
+                return;
+            }
+        canvas.Clear(palette.Window);
+    }
+
     internal static void Round(Graphics canvas, RectangleF bounds, float radius, Color fill, Color? stroke = null)
     {
         if (bounds.Width <= 1 || bounds.Height <= 1) return;
@@ -167,6 +180,7 @@ internal class SurfacePanel : Panel, IThemeControl
 {
     private Palette _palette = Palette.Light;
     private readonly bool _field;
+    internal Color FillColor => _field ? _palette.Field : _palette.Surface;
 
     internal SurfacePanel(bool field = false)
     {
@@ -183,7 +197,7 @@ internal class SurfacePanel : Panel, IThemeControl
         base.OnPaintBackground(e);
         bool focused = _field && ContainsFocus;
         Artwork.Round(e.Graphics, new RectangleF(.5f, .5f, Width - 1f, Height - 1f), (_field ? 10f : 16f) * DeviceDpi / 96f,
-            _field ? _palette.Field : _palette.Surface, focused ? _palette.Accent : _palette.Border);
+            FillColor, focused ? _palette.Accent : _palette.Border);
     }
 }
 
@@ -329,13 +343,11 @@ internal sealed class DeskButton : Button, IThemeControl
         _primary = primary;
         _compact = compact;
         Font = AppFonts.Strong;
-        SetStyle(ControlStyles.SupportsTransparentBackColor | ControlStyles.OptimizedDoubleBuffer |
-                 ControlStyles.UserPaint, true);
-        UseVisualStyleBackColor = false;
-        BackColor = Color.Transparent;
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
         FlatStyle = FlatStyle.Flat;
+        SetStyle(ControlStyles.Opaque | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
+        UseVisualStyleBackColor = false;
         Margin = new Padding(6, 0, 0, 0);
         Cursor = Cursors.Hand;
     }
@@ -365,6 +377,7 @@ internal sealed class DeskButton : Button, IThemeControl
 
     protected override void OnPaint(PaintEventArgs e)
     {
+        Artwork.ButtonBackground(e.Graphics, this, _palette);
         if (Width < 2 || Height < 2) return;
         Color ink = Enabled ? _primary ? _palette.OnAccent : _chosen ? _palette.Accent : _palette.Text : _palette.Muted;
         Color fill = !Enabled ? _palette.Field : _primary ? _palette.Accent :
@@ -450,6 +463,45 @@ internal sealed class InventoryList : ListBox, IThemeControl
         UpdateViewport();
     }
 
+    internal bool ReplacingRows { get; private set; }
+
+    internal void ReplaceRows<T>(T[] rows, int selected, bool keepPosition, Func<T, string> id) where T : class
+    {
+        int previous = TopIndex;
+        // Selection and the first visible row are independent when the user has scrolled.
+        // Anchor by ID so an insert above the viewport does not shift the visible rows.
+        string? anchor = keepPosition && previous >= 0 && previous < Items.Count ? id((T)Items[previous]) : null;
+        bool sameRows = Items.Count == rows.Length && Items.Cast<T>().SequenceEqual(rows);
+        if (sameRows && SelectedIndex == selected)
+        {
+            if (!keepPosition) Invalidate(); // Search highlighting can change without changing the rows.
+            return;
+        }
+
+        ReplacingRows = true;
+        BeginUpdate();
+        try
+        {
+            if (!sameRows)
+            {
+                Items.Clear();
+                Items.AddRange(rows);
+            }
+            SelectedIndex = selected;
+            if (anchor != null && rows.Length > 0)
+            {
+                int index = Array.FindIndex(rows, row => id(row) == anchor);
+                TopIndex = Math.Min(index >= 0 ? index : previous, LastTopIndex);
+            }
+        }
+        finally
+        {
+            EndUpdate();
+            ReplacingRows = false;
+            UpdateViewport();
+        }
+    }
+
     internal void UpdateViewport()
     {
         if (IsHandleCreated && (GetWindowLong(Handle, WindowStyleIndex) & VerticalScrollStyle) != 0)
@@ -486,7 +538,7 @@ internal sealed class InventoryList : ListBox, IThemeControl
     protected override void OnSelectedIndexChanged(EventArgs e)
     {
         base.OnSelectedIndexChanged(e);
-        UpdateViewport();
+        if (!ReplacingRows) UpdateViewport();
     }
 
     protected override void OnSizeChanged(EventArgs e)

@@ -45,15 +45,25 @@ internal sealed class AppearanceDialog : ThemedDialog
     private readonly Dictionary<ThemeMode, DeskButton> _options = new();
     internal ThemeMode SelectedMode { get; private set; }
 
-    internal AppearanceDialog(ThemeMode mode) : base("Настройки", new Size(495, 432), Palette.Resolve(mode))
+    private readonly CheckBox _automatic = new() { Text = "Проверять раз в сутки", Dock = DockStyle.Fill, Margin = Padding.Empty };
+    private readonly Label _updateNote = CatalogWindow.Caption("", AppFonts.Small, Tone.Muted);
+    private readonly DeskButton _check = new("Проверить", Glyph.Refresh, compact: true);
+    private readonly DeskButton _download = new("Скачать EXE", compact: true, primary: true);
+    private readonly AppUpdates _updates;
+    internal bool AutomaticUpdates => _automatic.Checked;
+
+    internal AppearanceDialog(ThemeMode mode, AppUpdates updates, CancellationToken stop)
+        : base("Настройки", new Size(525, 568), Palette.Resolve(mode))
     {
-        var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, Padding = new Padding(17) };
+        _updates = updates;
+        var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Padding = new Padding(17) };
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 41));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 136));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 176));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 57));
         Controls.Add(root);
-        root.Controls.Add(CatalogWindow.Caption("Внешний вид", AppFonts.Brand), 0, 0);
+        root.Controls.Add(CatalogWindow.Caption("Настройки", AppFonts.Brand), 0, 0);
         var surface = new SurfacePanel { Padding = new Padding(13, 9, 13, 10), Margin = Padding.Empty };
         var content = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
         content.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
@@ -73,6 +83,9 @@ internal sealed class AppearanceDialog : ThemedDialog
         content.Controls.Add(CatalogWindow.Caption("Системная тема следует настройкам Windows.", AppFonts.Small, Tone.Muted), 0, 2);
         surface.Controls.Add(content);
         root.Controls.Add(surface, 0, 1);
+        root.Controls.Add(UpdateCard(stop), 0, 2);
+        Shown += (_, _) => { _updates.Changed += UpdateState; UpdateState(); };
+        FormClosed += (_, _) => _updates.Changed -= UpdateState;
 
         var guide = new SurfacePanel { Padding = new Padding(13, 9, 13, 11), Margin = new Padding(0, 10, 0, 0) };
         var shortcuts = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 6 };
@@ -99,16 +112,72 @@ internal sealed class AppearanceDialog : ThemedDialog
             shortcuts.Controls.Add(hint, 1, row++);
         }
         guide.Controls.Add(shortcuts);
-        root.Controls.Add(guide, 0, 2);
+        root.Controls.Add(guide, 0, 3);
         var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, 10, 0, 0) };
         var save = new DeskButton("Сохранить", primary: true) { DialogResult = DialogResult.OK };
         var cancel = new DeskButton("Отмена") { DialogResult = DialogResult.Cancel };
         actions.Controls.Add(save);
         actions.Controls.Add(cancel);
-        root.Controls.Add(actions, 0, 3);
+        root.Controls.Add(actions, 0, 4);
         AcceptButton = save;
         CancelButton = cancel;
         SelectMode(mode);
+    }
+
+    private Control UpdateCard(CancellationToken stop)
+    {
+        var card = new SurfacePanel { Padding = new Padding(13, 9, 13, 11), Margin = new Padding(0, 10, 0, 0) };
+        var grid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 3 };
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
+        grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
+        grid.Controls.Add(CatalogWindow.Caption("Обновления с GitHub", AppFonts.Strong), 0, 0);
+        var installed = CatalogWindow.Caption($"Установлена {AppUpdates.Installed}", AppFonts.Small, Tone.Accent);
+        installed.TextAlign = ContentAlignment.MiddleRight;
+        installed.AutoSize = true;
+        grid.Controls.Add(installed, 1, 0);
+        grid.SetColumnSpan(installed, 2);
+        grid.Controls.Add(_updateNote, 0, 1);
+        grid.SetColumnSpan(_updateNote, 3);
+        _automatic.Checked = _updates.Automatic;
+        _automatic.AccessibleDescription = "Проверять обновления при запуске не чаще одного раза в сутки.";
+        grid.Controls.Add(_automatic, 0, 2);
+        grid.Controls.Add(_check, 1, 2);
+        grid.Controls.Add(_download, 2, 2);
+        _check.Click += async (_, _) => await _updates.CheckAsync(manual: true, stop);
+        _download.Click += (_, _) =>
+        {
+            if (_updates.Available is not { } version || _updates.Busy) return;
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(AppUpdates.DownloadUrl(version))
+                    { UseShellExecute = true })?.Dispose();
+            }
+            catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException)
+            {
+                _updateNote.Text = "Не удалось открыть ссылку. Проверьте браузер по умолчанию.";
+            }
+        };
+        card.Controls.Add(grid);
+        return card;
+    }
+
+    private void UpdateState()
+    {
+        _check.Enabled = _download.Enabled = !_updates.Busy;
+        _download.Visible = _updates.Available != null;
+        _updateNote.Text = (_updates.Busy, _updates.Available, _updates.Error, _updates.LastCheck) switch
+        {
+            (true, _, _, _) => "Проверяем последнюю версию на GitHub…",
+            (_, { } cached, { } error, _) => $"Ранее найдена версия {cached}. {error}",
+            (_, _, { } error, _) => error,
+            (_, { } version, _, _) => $"Доступна версия {version}. Скачайте EXE, закройте приложение и замените старый файл новым.",
+            (_, _, _, { } last) => $"Новых версий нет. Проверено {last.LocalDateTime:dd.MM.yyyy в HH:mm}.",
+            _ => "Нажмите «Проверить», чтобы найти новую версию. Скачивание вручную."
+        };
     }
 
     private void SelectMode(ThemeMode mode)

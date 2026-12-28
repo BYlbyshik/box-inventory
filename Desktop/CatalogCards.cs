@@ -17,9 +17,7 @@ internal sealed class SourceOption : Button, IThemeControl
         Margin = new Padding(0, 5, 0, 5);
         Cursor = Cursors.Hand;
         FlatStyle = FlatStyle.Flat;
-        SetStyle(ControlStyles.SupportsTransparentBackColor | ControlStyles.OptimizedDoubleBuffer |
-                 ControlStyles.UserPaint, true);
-        BackColor = Color.Transparent;
+        SetStyle(ControlStyles.Opaque | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
         UseVisualStyleBackColor = false;
     }
 
@@ -27,6 +25,7 @@ internal sealed class SourceOption : Button, IThemeControl
 
     protected override void OnPaint(PaintEventArgs e)
     {
+        Artwork.ButtonBackground(e.Graphics, this, _palette);
         int Dp(int value) => (int)Math.Round(value * DeviceDpi / 96f);
         bool active = Enabled && (_pointed || Focused && ShowFocusCues);
         Artwork.Round(e.Graphics, new RectangleF(.5f, .5f, Width - 1f, Height - 1f), Dp(14),

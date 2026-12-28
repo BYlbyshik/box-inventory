@@ -4,10 +4,12 @@ using BoxInventory.Windows;
 using ZXing;
 
 await DocSpaceChecks.Run();
+DesktopUiChecks.Run();
 
 var root = Directory.CreateTempSubdirectory("inventory-checks-");
 try
 {
+    await AppUpdateChecks.Run(root.FullName);
     var a = new Catalog(Path.Combine(root.FullName, "a"));
     var b = new Catalog(Path.Combine(root.FullName, "b"));
     var c = new Catalog(Path.Combine(root.FullName, "c"));

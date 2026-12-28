@@ -61,6 +61,7 @@ public final class MainActivity extends Activity {
     private static final ExecutorService IO = Executors.newSingleThreadExecutor();
     private final Locale russian = Locale.forLanguageTag("ru");
     private InventoryViews ui;
+    private AppUpdates updates;
     private InventoryFiles files;
     private SyncController sync;
     private Inventory inventory;
@@ -69,12 +70,13 @@ public final class MainActivity extends Activity {
     private String cloudParent = "catalog", backupParent = "cloud";
     private int theme, order, catalogY, detailY;
     private ScrollView scroll;
-    private TextView resultTitle;
+    private TextView resultTitle, boxCount, unitCount, detailName, detailPlace;
+    private View sortBar;
     private LinearLayout root, body, bar, list, header;
     private EditText itemName, itemQuantity;
     private Bundle itemDraft;
     private boolean busy;
-    private long shownRevision;
+    private boolean readingSync;
     private TextView syncStatus;
     private final Handler timer = new Handler(Looper.getMainLooper());
     private final Runnable syncListener = this::refreshScreen;
@@ -85,9 +87,16 @@ public final class MainActivity extends Activity {
         }
     };
 
+    private int choice(String key, int count) {
+        try {
+            int value = getPreferences(MODE_PRIVATE).getInt(key, 0);
+            return value >= 0 && value < count ? value : 0;
+        } catch (ClassCastException oldSetting) { return 0; }
+    }
+
     @Override public void onCreate(Bundle state) {
-        theme = getPreferences(MODE_PRIVATE).getInt("theme", 0);
-        order = getPreferences(MODE_PRIVATE).getInt("order", 0);
+        theme = choice("theme", 3);
+        order = choice("order", SORTS.length);
         boolean systemDark = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
                 == Configuration.UI_MODE_NIGHT_YES;
         boolean dark = theme == 2 || (theme == 0 && systemDark);
@@ -96,6 +105,7 @@ public final class MainActivity extends Activity {
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
                 | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
         ui = new InventoryViews(this, dark);
+        updates = new AppUpdates(this, ui);
         files = new InventoryFiles(getFilesDir());
         sync = SyncController.get(this);
         if (state != null) {
@@ -112,9 +122,10 @@ public final class MainActivity extends Activity {
         }
         try {
             inventory = sync.load();
-            shownRevision = sync.revision();
             render();
         } catch (Exception unreadable) {
+            inventory = null;
+            screen = "catalog";
             layout("Коробки", null);
             ui.add(body, ui.text("Не удалось открыть журнал", 25, ui.ink, true), 18);
             ui.add(body, ui.text("Можно восстановить данные из резервной копии.", 16, ui.muted, false), 12);
@@ -124,6 +135,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        updates.resume();
         sync.observe(syncListener);
         sync.schedulePeriodic();
         timer.post(poll);
@@ -133,32 +145,40 @@ public final class MainActivity extends Activity {
     @Override protected void onPause() {
         timer.removeCallbacks(poll);
         sync.removeObserver(syncListener);
+        updates.pause();
         super.onPause();
     }
 
     private void refreshScreen() {
-        if (syncStatus != null) syncStatus.setText(syncMessage());
-        if (busy || inventory == null || shownRevision == sync.revision()
+        if (syncStatus != null) updateText(syncStatus, syncMessage());
+        if (busy || readingSync || inventory == null || inventory.revision == sync.revision()
                 || !(screen.equals("catalog") || screen.equals("box"))) return;
-        if (getCurrentFocus() instanceof EditText) return;
-        readLatest(null);
-    }
-
-    private void readLatest(Runnable after) {
-        long revision = sync.revision();
+        readingSync = true;
         IO.execute(() -> {
             try {
                 Inventory latest = sync.load();
                 runOnUiThread(() -> {
-                    if (isDestroyed() || isFinishing() || busy) return;
-                    rememberScroll();
-                    inventory = latest;
-                    shownRevision = revision;
-                    if (after != null) after.run();
-                    else if ((screen.equals("catalog") || screen.equals("box")) && !(getCurrentFocus() instanceof EditText)) render();
+                    readingSync = false;
+                    if (isDestroyed() || isFinishing() || busy || latest.revision <= inventory.revision) return;
+                    if (latest.revision == sync.revision()) applySnapshot(latest);
+                    else refreshScreen(); // Coalesce overlapping peer updates into one pass.
                 });
-            } catch (Exception ignored) { }
+            } catch (Exception ignored) { runOnUiThread(() -> readingSync = false); }
         });
+    }
+
+    private static void updateText(TextView view, String text) {
+        if (!text.contentEquals(view.getText())) view.setText(text);
+    }
+
+    private void applySnapshot(Inventory latest) {
+        inventory = latest;
+        if (screen.equals("catalog")) updateCatalog();
+        if (screen.equals("box")) {
+            Inventory.Box current = inventory.find(boxId);
+            if (current != null) updateDetail(current);
+            else navigate("catalog");
+        }
     }
 
     @Override protected void onSaveInstanceState(Bundle state) {
@@ -194,7 +214,10 @@ public final class MainActivity extends Activity {
     }
 
     private void layout(String title, Runnable back) {
+        updates.clearViews();
         syncStatus = null;
+        resultTitle = boxCount = unitCount = detailName = detailPlace = null;
+        sortBar = list = null;
         root = ui.column();
         root.setBackgroundColor(ui.paper);
         root.setFocusableInTouchMode(true);
@@ -211,7 +234,7 @@ public final class MainActivity extends Activity {
         ui.equal(header, heading, back == null ? 0 : 6);
         if (back == null && inventory != null) {
             header.addView(ui.iconButton("Синхронизация", R.drawable.ic_sync, ui.ink, () -> navigate("cloud")));
-            header.addView(ui.iconButton("Настройки", R.drawable.ic_settings, ui.ink, () -> navigate("settings")));
+            header.addView(updates.settingsButton(() -> navigate("settings")));
         }
         root.addView(header);
         scroll = new ScrollView(this);
@@ -242,6 +265,7 @@ public final class MainActivity extends Activity {
         if (next.equals("backups")) backupParent = screen;
         screen = next;
         render();
+        refreshScreen();
     }
 
     private void rememberScroll() {
@@ -305,6 +329,7 @@ public final class MainActivity extends Activity {
         option("Синхронизация", sync.connected() ? sync.accountLabel() : "Только на этом устройстве",
                 R.drawable.ic_sync, () -> navigate("cloud"));
         option("Резервные копии", "Файлы, Google Диск и DocSpace", R.drawable.ic_archive, () -> navigate("backups"));
+        updates.addTo(body);
     }
 
     private void option(String title, String detail, int icon, Runnable click) {
@@ -336,10 +361,10 @@ public final class MainActivity extends Activity {
         overview.setPadding(ui.dp(19), ui.dp(9), ui.dp(10), ui.dp(9));
         LinearLayout totals = ui.column();
         ui.equal(overview, totals, 0);
-        long total = 0;
-        for (Inventory.Box box : inventory.boxes) total += units(box);
-        ui.add(totals, ui.text(count(inventory.boxes.size(), "коробка", "коробки", "коробок"), 24, Color.WHITE, true), 0);
-        ui.add(totals, ui.text(count(total, "предмет", "предмета", "предметов"), 16, 0xFFEDEAFF, false), 2);
+        boxCount = ui.text("", 24, Color.WHITE, true);
+        unitCount = ui.text("", 16, 0xFFEDEAFF, false);
+        ui.add(totals, boxCount, 0);
+        ui.add(totals, unitCount, 2);
         ImageView art = new ImageView(this);
         art.setImageResource(R.drawable.box_stack);
         overview.addView(art, new LinearLayout.LayoutParams(ui.dp(110), ui.dp(85)));
@@ -384,7 +409,8 @@ public final class MainActivity extends Activity {
                     showMatchingBoxes();
                 }).setNegativeButton("Отмена", null).show());
         toolbar.addView(sort);
-        if (!inventory.boxes.isEmpty()) ui.add(body, toolbar, 5);
+        sortBar = toolbar;
+        ui.add(body, sortBar, 5);
         list = ui.column();
         ui.add(body, list, 0);
         filter.setOnFocusChangeListener((v, focused) -> {
@@ -409,7 +435,7 @@ public final class MainActivity extends Activity {
             }
             @Override public void afterTextChanged(Editable value) { }
         });
-        showMatchingBoxes();
+        updateCatalog();
         restoreScroll(catalogY);
         bar.setVisibility(View.VISIBLE);
         ui.equal(bar, ui.action("Коробка", R.drawable.ic_plus, false, () -> boxForm(null)), 0);
@@ -425,8 +451,18 @@ public final class MainActivity extends Activity {
 
     private String normalize(String value) { return value.toLowerCase(russian).replace('ё', 'е'); }
 
+    private void updateCatalog() {
+        long total = 0;
+        for (Inventory.Box box : inventory.boxes) total += units(box);
+        updateText(boxCount, count(inventory.boxes.size(), "коробка", "коробки", "коробок"));
+        updateText(unitCount, count(total, "предмет", "предмета", "предметов"));
+        sortBar.setVisibility(inventory.boxes.isEmpty() ? View.GONE : View.VISIBLE);
+        showMatchingBoxes();
+    }
+
     private void showMatchingBoxes() {
-        list.removeAllViews();
+        InventoryRows rows = new InventoryRows(list, scroll);
+        int matches = 0;
         String query = normalize(search.trim());
         String id = BoxQr.idFromCode(query);
         if (id != null) query = id;
@@ -448,40 +484,52 @@ public final class MainActivity extends Activity {
                 }
                 if (match == null) continue;
             }
-            LinearLayout tile = ui.row();
-            ui.pad(tile, 12, 13);
-            tile.setBackground(ui.touch(ui.surface, 17, ui.line));
-            ImageView icon = new ImageView(this);
-            icon.setBackground(ui.shape(ui.soft, 13));
-            icon.setImageDrawable(ui.icon(R.drawable.ic_box, ui.accent, 26));
-            ui.pad(icon, 10, 10);
-            tile.addView(icon, new LinearLayout.LayoutParams(ui.dp(46), ui.dp(46)));
-            LinearLayout copy = ui.column();
-            ui.equal(tile, copy, 12);
-            ui.add(copy, ui.shortText(box.name, 17, ui.ink, true), 0);
-            boolean location = !box.place.isEmpty();
-            TextView subtitle = ui.shortText(location ? box.place : shortId(box), 13, ui.muted, false);
-            if (location) ui.prefix(subtitle, R.drawable.ic_place, ui.muted, 14);
-            ui.add(copy, subtitle, 3);
-            if (match != null) ui.add(copy, ui.shortText(match, 14, ui.accent, true), 5);
+            String matchedName = match;
             long amount = units(box);
-            TextView quantity = ui.text(amount == 0 ? "Пусто" : amount + " шт.", 13, ui.muted, true);
-            ui.pad(quantity, 8, 0);
-            tile.addView(quantity);
-            addChevron(tile);
-            tile.setOnClickListener(view -> showBox(box.id));
-            ui.add(list, tile, list.getChildCount() == 0 ? 1 : 9);
+            rows.add(box.id, ui.dp(matches++ == 0 ? 1 : 9), () -> boxTile(box, matchedName, amount),
+                    box.name, box.place, matchedName, amount);
         }
-        resultTitle.setText(query.isEmpty() ? "Все коробки" : "Найдено · " + list.getChildCount());
-        if (list.getChildCount() == 0) {
-            if (inventory.boxes.isEmpty()) {
-                empty(list, "Пока нет коробок", sync.connected()
-                        ? "Создайте первую коробку или дождитесь обновления общей базы."
-                        : "Нажмите «+ Коробка», чтобы добавить первую коробку, или подключитесь к общей базе.");
-                if (!sync.connected())
-                    ui.add(list, ui.action("Подключить базу", R.drawable.ic_sync, false, () -> navigate("cloud")), 14);
-            } else empty(list, "Ничего не найдено", "Попробуйте другое название, место хранения или ID коробки.");
-        }
+        updateText(resultTitle, query.isEmpty() ? "Все коробки" : "Найдено · " + matches);
+        if (matches == 0) rows.add("empty", 0, this::emptyCatalog, inventory.boxes.isEmpty(), sync.connected());
+        rows.finish();
+    }
+
+    private View emptyCatalog() {
+        LinearLayout content = ui.column();
+        if (inventory.boxes.isEmpty()) {
+            empty(content, "Пока нет коробок", sync.connected()
+                    ? "Создайте первую коробку или дождитесь обновления общей базы."
+                    : "Нажмите «+ Коробка», чтобы добавить первую коробку, или подключитесь к общей базе.");
+            if (!sync.connected())
+                ui.add(content, ui.action("Подключить базу", R.drawable.ic_sync, false, () -> navigate("cloud")), 14);
+        } else empty(content, "Ничего не найдено", "Попробуйте другое название, место хранения или ID коробки.");
+        return content;
+    }
+
+    private View boxTile(Inventory.Box box, String match, long amount) {
+        LinearLayout tile = ui.row();
+        ui.pad(tile, 12, 13);
+        tile.setBackground(ui.touch(ui.surface, 17, ui.line));
+        ImageView icon = new ImageView(this);
+        icon.setBackground(ui.shape(ui.soft, 13));
+        icon.setImageDrawable(ui.icon(R.drawable.ic_box, ui.accent, 26));
+        ui.pad(icon, 10, 10);
+        tile.addView(icon, new LinearLayout.LayoutParams(ui.dp(46), ui.dp(46)));
+        LinearLayout copy = ui.column();
+        ui.equal(tile, copy, 12);
+        ui.add(copy, ui.shortText(box.name, 17, ui.ink, true), 0);
+        boolean location = !box.place.isEmpty();
+        TextView subtitle = ui.shortText(location ? box.place : shortId(box), 13, ui.muted, false);
+        if (location) ui.prefix(subtitle, R.drawable.ic_place, ui.muted, 14);
+        ui.add(copy, subtitle, 3);
+        if (match != null) ui.add(copy, ui.shortText(match, 14, ui.accent, true), 5);
+        TextView quantity = ui.text(amount == 0 ? "Пусто" : amount + " шт.", 13, ui.muted, true);
+        ui.pad(quantity, 8, 0);
+        tile.addView(quantity);
+        addChevron(tile);
+        String id = box.id;
+        tile.setOnClickListener(view -> showBox(id));
+        return tile;
     }
 
     private String shortId(Inventory.Box box) {
@@ -490,15 +538,14 @@ public final class MainActivity extends Activity {
 
     private void detail(Inventory.Box box) {
         layout("Карточка коробки", () -> navigate("catalog"));
-        header.addView(ui.iconButton("Изменить коробку", R.drawable.ic_edit, ui.ink, () -> boxForm(box)));
+        header.addView(ui.iconButton("Изменить коробку", R.drawable.ic_edit, ui.ink, () -> boxForm(inventory.find(boxId))));
         LinearLayout hero = panel(ui.accent, 20);
         hero.setBackground(ui.banner());
-        ui.add(hero, ui.text(box.name, 25, Color.WHITE, true), 0);
-        if (!box.place.isEmpty()) {
-            TextView place = ui.text(box.place, 15, 0xFFEDEAFF, false);
-            ui.prefix(place, R.drawable.ic_place, 0xFFEDEAFF, 17);
-            ui.add(hero, place, 5);
-        }
+        detailName = ui.text("", 25, Color.WHITE, true);
+        ui.add(hero, detailName, 0);
+        detailPlace = ui.text("", 15, 0xFFEDEAFF, false);
+        ui.prefix(detailPlace, R.drawable.ic_place, 0xFFEDEAFF, 17);
+        ui.add(hero, detailPlace, 5);
         LinearLayout tools = ui.row();
         TextView id = ui.text(shortId(box), 13, Color.WHITE, true);
         ui.prefix(id, R.drawable.ic_copy, Color.WHITE, 16);
@@ -518,33 +565,54 @@ public final class MainActivity extends Activity {
 
         LinearLayout title = ui.row();
         ui.equal(title, ui.text("Содержимое", 19, ui.ink, true), 0);
-        title.addView(ui.text(units(box) + " шт.", 15, ui.muted, true));
+        unitCount = ui.text("", 15, ui.muted, true);
+        title.addView(unitCount);
         ui.add(body, title, 19);
-        if (box.items.isEmpty()) empty(body, "Коробка пока пуста", "Добавьте предметы, количество и фотографии.");
-        for (Inventory.Item item : box.items) {
-            LinearLayout tile = ui.row();
-            tile.setPadding(ui.dp(12), ui.dp(11), ui.dp(5), ui.dp(11));
-            tile.setBackground(ui.touch(ui.surface, 17, ui.line));
-            if (item.photo != null) {
-                ImageView thumb = image(item.photo, 160, true);
-                thumb.setContentDescription("Увеличить фото · " + item.name);
-                thumb.setOnClickListener(v -> photoPreview(item.name, item.photo));
-                tile.addView(thumb, new LinearLayout.LayoutParams(ui.dp(50), ui.dp(50)));
-            }
-            LinearLayout copy = ui.column();
-            ui.equal(tile, copy, item.photo != null ? 11 : 3);
-            ui.add(copy, ui.text(item.name, 16, ui.ink, true), 0);
-            ui.add(copy, ui.text(item.quantity + " шт.", 14, ui.muted, false), 3);
-            tile.addView(ui.iconButton("Извлечь · " + item.name, R.drawable.ic_minus, ui.accent,
-                    () -> changeUnits(box, item, false)));
-            tile.addView(ui.iconButton("Пополнить · " + item.name, R.drawable.ic_plus, ui.accent,
-                    () -> changeUnits(box, item, true)));
-            tile.setOnClickListener(view -> beginItem(item));
-            ui.add(body, tile, 9);
-        }
+        list = ui.column();
+        ui.add(body, list, 0);
+        updateDetail(box);
         restoreScroll(detailY);
         bar.setVisibility(View.VISIBLE);
         ui.equal(bar, ui.action("Добавить предмет", R.drawable.ic_plus, true, () -> beginItem(null)), 0);
+    }
+
+    private void updateDetail(Inventory.Box box) {
+        updateText(detailName, box.name);
+        updateText(detailPlace, box.place);
+        detailPlace.setVisibility(box.place.isEmpty() ? View.GONE : View.VISIBLE);
+        updateText(unitCount, units(box) + " шт.");
+        InventoryRows rows = new InventoryRows(list, scroll);
+        if (box.items.isEmpty()) rows.add("empty", 0, () -> {
+            LinearLayout content = ui.column();
+            empty(content, "Коробка пока пуста", "Добавьте предметы, количество и фотографии.");
+            return content;
+        });
+        for (Inventory.Item item : box.items) {
+            rows.add(item.id, ui.dp(9), () -> itemTile(item), item.name, item.quantity, item.photo);
+        }
+        rows.finish();
+    }
+
+    private View itemTile(Inventory.Item item) {
+        LinearLayout tile = ui.row();
+        tile.setPadding(ui.dp(12), ui.dp(11), ui.dp(5), ui.dp(11));
+        tile.setBackground(ui.touch(ui.surface, 17, ui.line));
+        if (item.photo != null) {
+            ImageView thumb = image(item.photo, 160, true);
+            thumb.setContentDescription("Увеличить фото · " + item.name);
+            thumb.setOnClickListener(v -> photoPreview(item.name, item.photo));
+            tile.addView(thumb, new LinearLayout.LayoutParams(ui.dp(50), ui.dp(50)));
+        }
+        LinearLayout copy = ui.column();
+        ui.equal(tile, copy, item.photo != null ? 11 : 3);
+        ui.add(copy, ui.text(item.name, 16, ui.ink, true), 0);
+        ui.add(copy, ui.text(item.quantity + " шт.", 14, ui.muted, false), 3);
+        tile.addView(ui.iconButton("Извлечь · " + item.name, R.drawable.ic_minus, ui.accent,
+                () -> changeUnits(item, false)));
+        tile.addView(ui.iconButton("Пополнить · " + item.name, R.drawable.ic_plus, ui.accent,
+                () -> changeUnits(item, true)));
+        tile.setOnClickListener(view -> beginItem(item));
+        return tile;
     }
 
     private void copyId(Inventory.Box box) {
@@ -745,7 +813,8 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void changeUnits(Inventory.Box box, Inventory.Item item, boolean add) {
+    private void changeUnits(Inventory.Item item, boolean add) {
+        String targetId = boxId;
         int maximum = add ? Inventory.QUANTITY_LIMIT - item.quantity : item.quantity;
         if (maximum < 1) { notice("Достигнут предел количества."); return; }
         LinearLayout form = ui.column();
@@ -765,14 +834,14 @@ public final class MainActivity extends Activity {
             if (count == 0) return;
             dialog.dismiss();
             edit(next -> {
-                Inventory.Box target = next.find(box.id);
+                Inventory.Box target = next.find(targetId);
                 Inventory.Item old = target.find(item.id);
                 if (old == null) return;
                 int index = target.items.indexOf(old);
                 int revised = Math.min(Inventory.QUANTITY_LIMIT, old.quantity + (add ? count : -count));
                 if (revised <= 0) target.items.remove(index);
                 else target.items.set(index, new Inventory.Item(old.id, old.name, revised, old.photo));
-            }, () -> showBox(box.id));
+            }, () -> updateDetail(inventory.find(targetId)));
         });
     }
 
@@ -794,7 +863,7 @@ public final class MainActivity extends Activity {
     private void edit(Consumer<Inventory> change, Runnable after) {
         hideKeyboard();
         work("Сохраняем…", "Не удалось сохранить изменения", () -> sync.edit(change),
-                changed -> { inventory = changed; shownRevision = sync.revision(); after.run(); });
+                changed -> { inventory = changed; after.run(); });
     }
 
     private void label(Inventory.Box box) {
@@ -828,6 +897,13 @@ public final class MainActivity extends Activity {
     }
 
     private String syncMessage() {
+        String summary = syncSummary();
+        return screen.equals("cloud") && sync.backgroundRestricted()
+                ? summary + "\n\nAndroid ограничил фоновую синхронизацию. Оставьте приложение открытым для обмена."
+                : summary;
+    }
+
+    private String syncSummary() {
         DocSpaceIssue issue = sync.portalIssue();
         if (issue != null && screen.equals("cloud")) {
             return issue.title + "\n" + issue.detail + "\n\n" + issue.hint + "\n\n" + lastSyncTime();
@@ -1141,7 +1217,6 @@ public final class MainActivity extends Activity {
 
     private void reloaded(Inventory latest) {
         inventory = latest;
-        shownRevision = sync.revision();
         render();
     }
 
@@ -1292,8 +1367,7 @@ public final class MainActivity extends Activity {
                     sync.refresh(true);
                     return sync.load();
                 }, updated -> {
-                    inventory = updated;
-                    shownRevision = sync.revision();
+                    applySnapshot(updated);
                     if (inventory.find(id) != null) showBox(id);
                     else missingBox();
                 });
@@ -1397,6 +1471,7 @@ public final class MainActivity extends Activity {
                     waiting.dismiss();
                     busy = false;
                     success.accept(result);
+                    refreshScreen();
                 });
             } catch (Exception error) {
                 runOnUiThread(() -> {
@@ -1404,6 +1479,7 @@ public final class MainActivity extends Activity {
                     waiting.dismiss();
                     busy = false;
                     failure.accept(error);
+                    refreshScreen();
                 });
             }
         });

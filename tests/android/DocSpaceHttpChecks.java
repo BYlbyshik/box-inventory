@@ -138,6 +138,8 @@ public final class DocSpaceHttpChecks {
 
     public static void main(String[] args) throws Exception {
         URL.setURLStreamHandlerFactory(protocol -> {
+            // New Android releases also look up local JAR resources while initializing UUID.
+            if ("jar".equals(protocol) || "file".equals(protocol)) return null;
             check("https".equals(protocol), "Unexpected protocol");
             return new URLStreamHandler() {
                 @Override protected URLConnection openConnection(URL url) { return new Stub(url); }

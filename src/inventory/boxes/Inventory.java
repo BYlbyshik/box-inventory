@@ -17,6 +17,8 @@ final class Inventory {
     static final int QUANTITY_LIMIT = 999_999;
     private static final Pattern ID = Pattern.compile("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}");
     final List<Box> boxes = new ArrayList<>();
+    // In-memory snapshot version. Never persisted, exported or shared with peers.
+    long revision;
 
     static String newId() { return UUID.randomUUID().toString(); }
     static boolean isId(String id) { return id != null && ID.matcher(id).matches(); }

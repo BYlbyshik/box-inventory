@@ -58,6 +58,7 @@ final class SyncController {
     private volatile long lastSync;
     private volatile String status = "";
     private volatile DocSpaceIssue portalIssue;
+    private volatile boolean backgroundRestricted;
     private volatile long revision;
     private boolean running;
     private boolean rerun;
@@ -71,12 +72,17 @@ final class SyncController {
         settings = context.getSharedPreferences("cloud-sync", Context.MODE_PRIVATE);
         files = new InventoryFiles(context.getFilesDir());
         deviceJournal = new SyncJournal(context.getFilesDir(), files);
-        String scope = settings.getString("activeMeshCatalog", "");
+        String scope = saved("activeMeshCatalog", "");
         journal = scope.matches("[0-9a-f]{64}") ? meshJournal(scope) : deviceJournal;
-        lastSync = settings.getLong("lastSync", 0);
+        Object time = settings.getAll().get("lastSync");
+        if (time instanceof Number) lastSync = ((Number) time).longValue();
     }
 
-    synchronized Inventory load() throws Exception { return journal.inventory(); }
+    synchronized Inventory load() throws Exception {
+        Inventory snapshot = journal.inventory();
+        snapshot.revision = revision;
+        return snapshot;
+    }
     synchronized boolean hasJournal() { return journal.active(); }
     synchronized Inventory edit(Consumer<Inventory> mutation) throws Exception {
         Inventory before = journal.inventory();
@@ -87,7 +93,7 @@ final class SyncController {
             files.save(changed);
             files.sweep(changed);
         }
-        revision++;
+        changed.revision = ++revision;
         if (connected()) {
             scheduleUpload();
             request();
@@ -102,25 +108,38 @@ final class SyncController {
         }
         Inventory restored = files.restore(input);
         files.sweep(restored);
-        revision++;
+        restored.revision = ++revision;
         return restored;
     }
 
-    private synchronized String pendingFolder() { return settings.getString("folder", ""); }
+    private String saved(String key, String fallback) {
+        try { return settings.getString(key, fallback); }
+        catch (ClassCastException oldValue) { return fallback; }
+    }
+
+    private synchronized String pendingFolder() {
+        Object folder = settings.getAll().get("folder");
+        return folder instanceof Number || folder instanceof String ? folder.toString() : "";
+    }
     synchronized String folderPath() {
         String oldId = pendingFolder();
-        return settings.getString("folderPath", oldId.isEmpty() ? DocSpacePath.DEFAULT : oldId);
+        return saved("folderPath", oldId.isEmpty() ? DocSpacePath.DEFAULT : oldId);
     }
-    synchronized String portal() { return settings.getString("portal", ""); }
-    boolean connected() { return !settings.getString("mode", "").isEmpty(); }
-    boolean meshConnected() { return settings.getString("mode", "").equals("mesh"); }
-    boolean hasMeshCatalog() { return settings.getBoolean("meshInitialized", false); }
-    boolean showingMeshCatalog() { return !settings.getString("activeMeshCatalog", "").isEmpty(); }
-    String accountLabel() { return settings.getString("label", ""); }
+    synchronized String portal() { return saved("portal", ""); }
+    boolean connected() {
+        String mode = saved("mode", "");
+        if (mode.equals("mesh")) return showingMeshCatalog();
+        return mode.equals("docspace") || mode.equals("google");
+    }
+    boolean meshConnected() { return saved("mode", "").equals("mesh") && showingMeshCatalog(); }
+    boolean hasMeshCatalog() { return Boolean.TRUE.equals(settings.getAll().get("meshInitialized")); }
+    boolean showingMeshCatalog() { return saved("activeMeshCatalog", "").matches("[0-9a-f]{64}"); }
+    String accountLabel() { return saved("label", ""); }
     long revision() { return revision; }
     long lastSync() { return lastSync; }
     String status() { return status; }
     DocSpaceIssue portalIssue() { return portalIssue; }
+    boolean backgroundRestricted() { return backgroundRestricted && connected() && !meshConnected(); }
     synchronized void observe(Runnable listener) { observer = listener; }
     synchronized void removeObserver(Runnable listener) { if (observer == listener) observer = null; }
 
@@ -221,28 +240,39 @@ final class SyncController {
     }
 
     private void cancelJobs() {
-        JobScheduler scheduler = context.getSystemService(JobScheduler.class);
-        scheduler.cancel(SEND_JOB);
-        scheduler.cancel(POLL_JOB);
+        try {
+            JobScheduler scheduler = context.getSystemService(JobScheduler.class);
+            if (scheduler == null) return;
+            scheduler.cancel(SEND_JOB);
+            scheduler.cancel(POLL_JOB);
+        } catch (RuntimeException unavailable) {
+            // A stale job checks the active storage again before doing any work.
+            android.util.Log.w("BoxInventory", "Could not cancel sync jobs");
+        }
     }
 
     void schedulePeriodic() {
-        if (!connected() || meshConnected()) return;
-        JobScheduler scheduler = context.getSystemService(JobScheduler.class);
-        if (scheduler.getPendingJob(POLL_JOB) != null) return;
-        scheduler.schedule(job(POLL_JOB).setPeriodic(15 * 60_000L).setPersisted(true).build());
+        if (connected() && !meshConnected()) backgroundRestricted = !schedule(POLL_JOB);
     }
 
     private void scheduleUpload() {
-        if (meshConnected()) return;
-        JobScheduler scheduler = context.getSystemService(JobScheduler.class);
-        if (scheduler.getPendingJob(SEND_JOB) != null) return;
-        scheduler.schedule(job(SEND_JOB).setMinimumLatency(2_000).setPersisted(true).build());
+        if (connected() && !meshConnected() && !schedule(SEND_JOB)) backgroundRestricted = true;
     }
 
-    private JobInfo.Builder job(int id) {
-        return new JobInfo.Builder(id, new ComponentName(context, InventorySyncJob.class))
-                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY);
+    private boolean schedule(int id) {
+        // A system restriction on background work must never block startup, local edits or foreground sync.
+        try {
+            JobScheduler scheduler = context.getSystemService(JobScheduler.class);
+            if (scheduler == null) return false;
+            if (scheduler.getPendingJob(id) != null) return true;
+            JobInfo.Builder job = new JobInfo.Builder(id, new ComponentName(context, InventorySyncJob.class))
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setPersisted(true);
+            if (id == POLL_JOB) job.setPeriodic(15 * 60_000L);
+            else job.setMinimumLatency(2_000);
+            return scheduler.schedule(job.build()) == JobScheduler.RESULT_SUCCESS;
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
     }
 
     synchronized void request() {
@@ -280,9 +310,8 @@ final class SyncController {
                 return;
             }
             if (!connected() || (!force && System.currentTimeMillis() - lastSync < 1_500)) return;
-            status = "Синхронизация…";
-            notifyObserver();
-            if (settings.getString("mode", "").equals("docspace")) {
+            // Keep the last result visible through background polls. Explicit sync has its own progress dialog.
+            if (saved("mode", "").equals("docspace")) {
                 DocSpace client = null;
                 try {
                     client = new DocSpace(CloudStorage.Portal.portalAddress(portal()), portalAuthorization());
@@ -453,7 +482,7 @@ final class SyncController {
     }
 
     private String driveToken() throws Exception {
-        String email = settings.getString("email", "");
+        String email = saved("email", "");
         AuthorizationResult result = Tasks.await(Identity.getAuthorizationClient(context).authorize(googleRequest(email)),
                 20, TimeUnit.SECONDS);
         if (result.hasResolution() || result.getAccessToken() == null) throw new AccessRequired();

@@ -56,6 +56,11 @@ try {
         Select-Object -First 1 -ExpandProperty FullName
     & (Join-Path $Sdk 'build-tools/36.1.0/apksigner.bat') verify --verbose --print-certs $apk
     if ($LASTEXITCODE) { throw 'APK signature verification failed.' }
+    # Android 14+ rejects network-constrained JobScheduler requests without this permission.
+    $permissions = & (Join-Path $Sdk 'build-tools/36.1.0/aapt.exe') dump permissions $apk
+    if ($LASTEXITCODE -or !($permissions -match 'android\.permission\.ACCESS_NETWORK_STATE\b')) {
+        throw 'Missing ACCESS_NETWORK_STATE in the packaged manifest. Cloud sync would fail on Android 14+.'
+    }
     $target = [IO.Path]::GetFullPath($Output, (Get-Location).Path)
     New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($target)) | Out-Null
     Copy-Item -LiteralPath $apk -Destination $target -Force

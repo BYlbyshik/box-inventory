@@ -33,7 +33,13 @@ internal sealed class Catalog(string cache) : IMeshJournal
             if (File.Exists(Path.Combine(_folder, name))) continue;
             byte[] data = await cloud.Download(id, stop);
             stop.ThrowIfCancellationRequested();
-            AcceptRecord(NamePattern.Match(name).Groups[1].Value, data);
+            try { AcceptRecord(NamePattern.Match(name).Groups[1].Value, data); }
+            catch (Exception error) when (cloud is PortalCloud && error is JsonException or InvalidDataException
+                or FormatException or KeyNotFoundException or InvalidOperationException)
+            {
+                throw new PortalIssue(PortalStep.Download, "Не удалось прочитать файл из DocSpace",
+                    "Проверьте целостность файлов базы и обновите приложение на всех устройствах.");
+            }
         }
         return Read();
     }

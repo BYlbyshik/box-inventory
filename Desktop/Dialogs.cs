@@ -201,62 +201,230 @@ internal sealed class LabelDialog : ThemedDialog
     }
 }
 
-internal sealed class PortalDialog : EntryDialog
+internal sealed class PortalDialog : ThemedDialog
 {
     private readonly TextBox _portal = new() { PlaceholderText = "https://example.onlyoffice.com" };
     private readonly TextBox _key = new() { UseSystemPasswordChar = true };
     private readonly TextBox _folder = new() { Text = PortalCloud.DefaultFolder, PlaceholderText = PortalCloud.DefaultFolder };
+    private readonly DeskButton _check = new("Проверить", Glyph.Refresh);
+    private readonly DeskButton _connect = new("Подключить", Glyph.Cloud, primary: true);
+    private readonly Dictionary<TextBox, Label> _captions = new();
+    private readonly PortalFeedback _feedback;
+    private readonly Action<CloudLogin> _save;
+    private readonly Palette _palette;
     private CancellationTokenSource? _pending;
-    internal CloudLogin? Login { get; private set; }
 
-    internal PortalDialog(Palette palette, CloudLogin? current = null)
-        : base("ONLYOFFICE DocSpace", "Подключить", 405, palette)
+    internal PortalDialog(Palette palette, CloudLogin? current, Action<CloudLogin> save)
+        : base("ONLYOFFICE DocSpace", new Size(554, 566), palette)
     {
+        _palette = palette;
+        _save = save;
         if (current is { Mode: "docspace" })
         {
             _portal.Text = current.Portal;
             _folder.Text = current.FolderPath ?? current.Folder ?? PortalCloud.DefaultFolder;
         }
-        Field("Адрес портала", _portal);
-        Field("API-ключ", _key);
-        Note("Создайте ключ в инструментах разработчика DocSpace. Для просмотра готовой базы достаточно доступа на чтение.");
-        Field("Папка базы", _folder);
-        Note("Путь от «Мои документы», например Склад/Коробки, или ID общей папки. Для создания папок нужны права на запись.");
-        SaveButton.Icon = Glyph.Cloud;
-        SaveButton.Click += async (_, _) => await Connect();
+        var root = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, Padding = new Padding(20, 12, 20, 18)
+        };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 59));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 123));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 55));
+        var heading = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, Margin = new Padding(0, 0, 0, 10) };
+        heading.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 54));
+        heading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        heading.Controls.Add(new GlyphView(Glyph.Cloud, tile: true) { Size = new Size(42, 42), Anchor = AnchorStyles.Left, Margin = Padding.Empty });
+        heading.Controls.Add(CatalogWindow.Caption(Text, AppFonts.Brand));
+        root.Controls.Add(heading, 0, 0);
+
+        var fields = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 9 };
+        fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        AddField(_portal, "Адрес портала", "Только HTTPS и имя портала, без пути к папке.");
+        AddField(_key, "API-ключ", "Создайте ключ в инструментах разработчика DocSpace с правом чтения.");
+        AddField(_folder, "Папка базы", "Путь в «Моих документах», например Склад/Коробки, или ID общей папки.");
+        var card = new SurfacePanel { Padding = new Padding(17, 8, 17, 9), Margin = Padding.Empty };
+        card.Controls.Add(fields);
+        root.Controls.Add(card, 0, 1);
+        _feedback = new PortalFeedback(palette) { Margin = new Padding(0, 12, 0, 0) };
+        root.Controls.Add(_feedback, 0, 2);
+
+        var actions = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, Margin = new Padding(0, 15, 0, 0) };
+        actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        actions.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        actions.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        var cancel = new DeskButton("Отмена") { DialogResult = DialogResult.Cancel, Margin = Padding.Empty };
+        actions.Controls.Add(cancel);
+        actions.Controls.Add(_check);
+        actions.Controls.Add(_connect);
+        root.Controls.Add(actions, 0, 3);
+        Controls.Add(root);
+        CancelButton = cancel;
+        _check.Click += async (_, _) => await Run(false);
+        _connect.Click += async (_, _) => await Run(true);
         FormClosing += (_, _) => _pending?.Cancel();
         ApplyPalette(palette);
+        ResetResult();
         ActiveControl = _portal.TextLength > 0 ? _key : _portal;
+
+        void AddField(TextBox input, string name, string note)
+        {
+            fields.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
+            fields.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            fields.RowStyles.Add(new RowStyle(SizeType.Percent, 33.33f));
+            var label = CatalogWindow.Caption(name, AppFonts.Strong);
+            _captions.Add(input, label);
+            fields.Controls.Add(label);
+            var border = new SurfacePanel(field: true) { Margin = Padding.Empty, Padding = new Padding(11, 8, 11, 0) };
+            input.AccessibleName = name;
+            input.AccessibleDescription = note;
+            input.BorderStyle = BorderStyle.None;
+            input.Dock = DockStyle.Top;
+            input.Enter += (_, _) => border.Invalidate();
+            input.Leave += (_, _) => border.Invalidate();
+            input.TextChanged += (_, _) => { if (_pending == null) ResetResult(); };
+            border.Click += (_, _) => input.Focus();
+            border.Controls.Add(input);
+            fields.Controls.Add(border);
+            fields.Controls.Add(CatalogWindow.Caption(note, AppFonts.Small, Tone.Muted));
+        }
     }
 
-    private async Task Connect()
+    private void ResetResult()
+    {
+        AcceptButton = _check;
+        _check.Text = "Проверить";
+        foreach (var label in _captions.Values) label.ForeColor = _palette.Text;
+        _feedback.ShowState("Просмотр и печать", "Проверка без изменений",
+            "«Проверить» не меняет текущую базу. «Подключить» сохранит доступ и создаст недостающие папки, если у ключа есть право записи.", _palette.Accent);
+    }
+
+    private void ShowIssue(PortalIssue issue)
+    {
+        _feedback.ShowIssue(issue);
+        AcceptButton = _check;
+        _check.Text = "Проверить снова";
+        TextBox? input = issue.Field switch
+        {
+            PortalField.Key => _key, PortalField.Portal => _portal, PortalField.Folder => _folder, _ => null
+        };
+        if (input == null) { _check.Focus(); return; }
+        _captions[input].ForeColor = _feedback.Warning;
+        input.Focus();
+        input.SelectAll();
+    }
+
+    private async Task Run(bool connect)
     {
         if (_pending != null) return;
         using var request = new CancellationTokenSource();
         _pending = request;
-        Fields.Enabled = SaveButton.Enabled = false;
-        SaveButton.Text = "Проверка…";
+        var step = PortalStep.Input;
+        void Report(PortalStep next)
+        {
+            step = next;
+            if (request.IsCancellationRequested || IsDisposed) return;
+            _feedback.ShowState(connect ? "Подключение" : "Проверка без изменений", PortalIssue.Label(next) + "…",
+                "Ждём ответ DocSpace. Запрос можно отменить.", _palette.Accent);
+        }
+        foreach (var (input, label) in _captions) { input.ReadOnly = true; label.ForeColor = _palette.Text; }
+        _check.Enabled = _connect.Enabled = false;
+        PortalIssue? issue = null;
         try
         {
-            var login = await PortalCloud.Connect(_portal.Text, _key.Text, _folder.Text, request.Token);
+            if (connect)
+            {
+                var login = await PortalCloud.Connect(_portal.Text, _key.Text, _folder.Text, request.Token, progress: Report);
+                if (request.IsCancellationRequested || IsDisposed) return;
+                step = PortalStep.Save;
+                _save(login);
+                _key.Clear();
+                DialogResult = DialogResult.OK;
+                return;
+            }
+            var found = await PortalCloud.Check(_portal.Text, _key.Text, _folder.Text, request.Token, progress: Report);
             if (request.IsCancellationRequested || IsDisposed) return;
-            _key.Clear();
-            Login = login;
-            DialogResult = DialogResult.OK;
+            _feedback.ShowState("Проверка завершена", found == null ? "Ключ принят, папка пока не найдена" : "Папка доступна для чтения",
+                found == null ? "Проверьте путь. При подключении приложение попробует создать недостающие папки. Для этого нужны права на запись."
+                              : $"DocSpace принял ключ. ID папки — {found.Folder}. Нажмите «Подключить», чтобы открыть каталог.", _palette.Success);
+            _check.Text = "Проверить ещё раз";
+            AcceptButton = _connect;
         }
-        catch (Exception error)
-        {
-            if (!request.IsCancellationRequested && !IsDisposed)
-                Invalid(CatalogWindow.Explain(error));
-        }
+        catch (Exception error) { issue = PortalIssue.From(error, step); }
         finally
         {
             _pending = null;
-            if (!IsDisposed && !request.IsCancellationRequested)
+            if (!request.IsCancellationRequested && !IsDisposed)
             {
-                Fields.Enabled = SaveButton.Enabled = true;
-                SaveButton.Text = "Подключить";
+                foreach (var input in _captions.Keys) input.ReadOnly = false;
+                _check.Enabled = _connect.Enabled = true;
+                if (issue != null) ShowIssue(issue);
+                else if (!connect) _connect.Focus();
             }
         }
+    }
+}
+
+internal sealed class PortalFeedback : SurfacePanel
+{
+    private readonly Label _stage = CatalogWindow.Caption("", AppFonts.Small, Tone.Muted);
+    private readonly Label _title = CatalogWindow.Caption("", AppFonts.Section);
+    private readonly Label _hint = CatalogWindow.Caption("", AppFonts.Body);
+    internal Color Warning { get; }
+
+    internal PortalFeedback(Palette palette)
+    {
+        Warning = SystemInformation.HighContrast ? palette.Text : palette.IsDark ? Color.FromArgb(255, 165, 151) : Color.FromArgb(175, 45, 37);
+        Padding = new Padding(17, 10, 17, 9);
+        var lines = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
+        lines.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        lines.RowStyles.Add(new RowStyle(SizeType.Absolute, 19));
+        lines.RowStyles.Add(new RowStyle(SizeType.Absolute, 29));
+        lines.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        lines.Controls.Add(_stage);
+        lines.Controls.Add(_title);
+        lines.Controls.Add(_hint);
+        Controls.Add(lines);
+    }
+
+    internal void ShowIssue(PortalIssue issue) => ShowState(issue.Stage, issue.Title, issue.Hint, Warning);
+
+    internal void ShowState(string stage, string title, string hint, Color ink)
+    {
+        _stage.Text = stage;
+        _title.ForeColor = ink;
+        _title.Text = title;
+        _hint.Text = hint;
+        AccessibleName = $"{stage}. {title}. {hint}";
+    }
+}
+
+internal sealed class PortalDetailsDialog : ThemedDialog
+{
+    internal PortalDetailsDialog(Palette palette, PortalIssue issue, bool hasCache)
+        : base("Синхронизация DocSpace", new Size(554, 257), palette)
+    {
+        var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Padding = new Padding(20, 12, 20, 18) };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 55));
+        root.Controls.Add(CatalogWindow.Caption(hasCache ? "DocSpace · Показана сохранённая копия" : "DocSpace · Каталог не обновлён", AppFonts.Section));
+        var feedback = new PortalFeedback(palette) { Margin = Padding.Empty };
+        root.Controls.Add(feedback);
+        var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, Margin = new Padding(0, 15, 0, 0) };
+        var retry = new DeskButton("Повторить", Glyph.Refresh, primary: true) { DialogResult = DialogResult.Retry };
+        var cancel = new DeskButton("Закрыть") { DialogResult = DialogResult.Cancel };
+        actions.Controls.Add(retry);
+        actions.Controls.Add(new DeskButton("Настройки DocSpace", Glyph.Settings) { DialogResult = DialogResult.OK });
+        actions.Controls.Add(cancel);
+        root.Controls.Add(actions);
+        Controls.Add(root);
+        CancelButton = cancel;
+        AcceptButton = retry;
+        ApplyPalette(palette);
+        feedback.ShowIssue(issue);
     }
 }

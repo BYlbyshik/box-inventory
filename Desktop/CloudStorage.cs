@@ -242,8 +242,9 @@ internal sealed class PortalCloud(string portal, string folder, string authoriza
         if (!address.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
             || !Uri.TryCreate(address, UriKind.Absolute, out var portal) || !portal.IsWellFormedOriginalString()
             || address.Contains('\\') || address.TrimEnd('/').AsSpan(prefix.Length).Contains('/')
-            || portal.AbsolutePath != "/" || portal.Query.Length != 0 || portal.Fragment.Length != 0 || portal.UserInfo.Length != 0)
-            throw new ArgumentException("Введите HTTPS-адрес портала без пути и параметров.");
+            || portal.Port == 0 || portal.AbsolutePath != "/" || portal.Query.Length != 0 || portal.Fragment.Length != 0 || portal.UserInfo.Length != 0)
+            throw new PortalIssue(PortalStep.Input, "Проверьте адрес портала",
+                "Введите HTTPS-адрес без пути к папке, параметров и данных пользователя.", PortalField.Portal);
         return portal;
     }
 
@@ -260,131 +261,173 @@ internal sealed class PortalCloud(string portal, string folder, string authoriza
         if (key.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)) key = key[7..].Trim();
         if (key.Length == 0 || key.Equals("Bearer", StringComparison.OrdinalIgnoreCase)
             || key.Any(ch => ch < '!' || ch > '~'))
-            throw new ArgumentException("Вставьте API-ключ DocSpace целиком, без пробелов.");
+            throw new PortalIssue(PortalStep.Input, "Проверьте API-ключ",
+                "Вставьте ключ DocSpace целиком, без пробелов и переносов строк.", PortalField.Key);
         return "Bearer " + key;
     }
 
     private static string[] FolderParts(string path)
     {
+        static PortalIssue Invalid(string hint) =>
+            new(PortalStep.Input, "Проверьте путь к папке", hint, PortalField.Folder);
         path = path.Trim();
         if (path.Length > 512)
-            throw new ArgumentException("Путь к папке должен быть одной строкой до 512 символов.");
+            throw Invalid("Путь к папке должен быть одной строкой до 512 символов.");
         if (string.IsNullOrWhiteSpace(path)) path = DefaultFolder;
         var parts = path.Replace('\\', '/').Split('/', StringSplitOptions.TrimEntries);
-        if (parts.Length > 16) throw new ArgumentException("Допустимо не более 16 уровней в пути.");
+        if (parts.Length > 16) throw Invalid("Допустимо не более 16 уровней в пути.");
         for (int i = 0; i < parts.Length; ++i)
         {
-            string part = parts[i] = parts[i].Normalize();
+            try { parts[i] = parts[i].Normalize(); }
+            catch (ArgumentException) { throw Invalid("Удалите недопустимые символы из названия папки."); }
+            string part = parts[i];
             if (part is "" or "." or ".." || part.Length > 165 || part.Any(char.IsControl) || part.Any(":*?\"<>|".Contains))
-                throw new ArgumentException("Проверьте названия папок. Разделяйте их через / и используйте до 165 символов в названии.");
+                throw Invalid("Разделяйте названия через / и используйте до 165 символов в названии. Уберите пустые уровни и спецсимволы.");
         }
         return parts;
     }
 
     internal static async Task<CloudLogin> Connect(string address, string apiKey, string path, CancellationToken stop,
-        HttpClient? transport = null)
+        HttpClient? transport = null, Action<PortalStep>? progress = null) =>
+        (await Resolve(address, apiKey, path, true, stop, transport, progress))!;
+
+    // A missing child can only be created on explicit connection. A check never writes or saves a login.
+    internal static Task<CloudLogin?> Check(string address, string apiKey, string path, CancellationToken stop,
+        HttpClient? transport = null, Action<PortalStep>? progress = null) =>
+        Resolve(address, apiKey, path, false, stop, transport, progress);
+
+    private static async Task<CloudLogin?> Resolve(string address, string apiKey, string path, bool create,
+        CancellationToken stop, HttpClient? transport, Action<PortalStep>? progress)
     {
+        stop.ThrowIfCancellationRequested();
+        progress?.Invoke(PortalStep.Input);
         var host = ParsePortal(address);
         var auth = Authorization(apiKey);
         var parts = FolderParts(path);
-        var api = new FilesApi(host, auth, transport ?? Http);
+        var api = new FilesApi(host, auth, transport ?? Http, progress);
         bool byId = parts[0].All(char.IsAsciiDigit);
-        string folder = byId ? Id(parts[0]) : await api.MyDocuments(stop);
+        if (byId && (!int.TryParse(parts[0], out int id) || id < 1 || id.ToString() != parts[0]))
+            throw new PortalIssue(PortalStep.Input, "Проверьте ID папки",
+                "Укажите положительный числовой ID без начальных нулей.", PortalField.Folder);
+        string folder = byId ? parts[0] : await api.MyDocuments(stop);
         for (int i = byId ? 1 : 0; i < parts.Length; ++i)
-            folder = await api.OpenChild(folder, parts[i], stop);
+        {
+            var next = await api.OpenChild(folder, parts[i], create, stop);
+            if (next == null) return null;
+            folder = next;
+        }
 
         // Validate read access before replacing a working connection, including direct IDs.
-        using var check = await api.Send($"{folder}?count=1&withSubFolders=false", stop);
-        var content = check.RootElement.GetProperty("response");
-        if (Id(content.GetProperty("current").GetProperty("id").ToString()) != folder)
-            throw new InvalidDataException("DocSpace вернул другую папку. Проверьте её ID.");
+        await api.Send(PortalStep.Folder, $"{folder}?count=1&withSubFolders=false", stop, data =>
+        {
+            if (Id(data.GetProperty("current").GetProperty("id").ToString()) != folder)
+                throw new PortalIssue(PortalStep.Folder, "DocSpace вернул другую папку",
+                    "Проверьте ID папки в DocSpace и укажите его вместо пути.", PortalField.Folder);
+            return true;
+        });
         var selected = string.Join("/", parts);
         var label = byId && parts.Length == 1 ? $"ID {folder}" : $"{selected} · ID {folder}";
         return new CloudLogin("docspace", $"{host.Authority} · {label}",
             Catalog.CacheFor("docspace:" + host.AbsoluteUri + ":" + folder), host.AbsoluteUri, folder, auth, FolderPath: selected);
     }
 
-    private sealed class FilesApi(Uri portal, string authorization, HttpClient client)
+    private sealed class FilesApi(Uri portal, string authorization, HttpClient client, Action<PortalStep>? progress = null)
     {
-        internal async Task<JsonDocument> Send(string path, CancellationToken stop, string? newTitle = null)
+        internal async Task<T> Send<T>(PortalStep step, string path, CancellationToken stop,
+            Func<JsonElement, T> parse, string? newTitle = null)
         {
-            var url = new Uri(portal, "api/2.0/files/" + path);
-            using var request = Request(newTitle == null ? HttpMethod.Get : HttpMethod.Post, url, authorization);
-            if (newTitle != null)
-                request.Content = new StringContent(JsonSerializer.Serialize(new { title = newTitle }), Encoding.UTF8, "application/json");
-            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, stop);
-            switch (response.StatusCode)
+            stop.ThrowIfCancellationRequested();
+            progress?.Invoke(step);
+            HttpStatusCode? status = null;
+            try
             {
-                case HttpStatusCode.Unauthorized:
-                    throw new InvalidDataException("DocSpace не принял API-ключ. Проверьте ключ и срок действия.");
-                case HttpStatusCode.Forbidden:
-                    throw new InvalidDataException(newTitle == null
-                        ? "Нет доступа к папке. Проверьте права ключа на чтение файлов и папок DocSpace."
-                        : "Нет прав для создания папки. Создайте её на телефоне или разрешите ключу запись.");
-                case HttpStatusCode.NotFound:
-                    throw new InvalidDataException("Папка DocSpace не найдена. Проверьте адрес портала и ID папки.");
+                var url = new Uri(portal, "api/2.0/files/" + path);
+                using var request = Request(newTitle == null ? HttpMethod.Get : HttpMethod.Post, url, authorization);
+                if (newTitle != null)
+                    request.Content = new StringContent(JsonSerializer.Serialize(new { title = newTitle }), Encoding.UTF8, "application/json");
+                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, stop);
+                status = response.StatusCode;
+                if (!response.IsSuccessStatusCode) throw PortalIssue.Http(step, response.StatusCode);
+                using var json = JsonDocument.Parse(await Read(response, 5 * 1024 * 1024, stop));
+                return parse(json.RootElement.GetProperty("response"));
             }
-            return JsonDocument.Parse(await Read(response, 5 * 1024 * 1024, stop));
-        }
-
-        internal async Task<string> MyDocuments(CancellationToken stop)
-        {
-            using var root = await Send("@my?count=1", stop);
-            return Id(root.RootElement.GetProperty("response").GetProperty("current").GetProperty("id").ToString());
-        }
-
-        private async Task<string?> Find(string parent, string title, CancellationToken stop)
-        {
-            using var children = await Send($"{parent}/subfolders", stop);
-            string? found = null;
-            foreach (var child in children.RootElement.GetProperty("response").EnumerateArray())
+            catch (Exception error) when (!stop.IsCancellationRequested && error is not PortalIssue)
             {
-                var name = child.GetProperty("title").GetString();
-                if (!title.Equals(name?.Normalize(), StringComparison.OrdinalIgnoreCase)) continue;
-                if (found != null)
-                    throw new InvalidDataException("Найдено несколько папок с таким названием. Введите числовой ID нужной папки.");
-                found = Id(child.GetProperty("id").ToString());
+                throw PortalIssue.From(error, step, status);
             }
-            return found;
         }
 
-        internal async Task<string> OpenChild(string parent, string title, CancellationToken stop)
+        internal Task<string> MyDocuments(CancellationToken stop) =>
+            Send(PortalStep.Documents, "@my?count=1", stop, data => Id(data.GetProperty("current").GetProperty("id").ToString()));
+
+        private Task<string?> Find(string parent, string title, CancellationToken stop) =>
+            Send(PortalStep.Folder, $"{parent}/subfolders", stop, data =>
+            {
+                string? found = null;
+                foreach (var child in data.EnumerateArray())
+                {
+                    var name = child.GetProperty("title").GetString();
+                    if (!title.Equals(name?.Normalize(), StringComparison.OrdinalIgnoreCase)) continue;
+                    if (found != null)
+                        throw new PortalIssue(PortalStep.Folder, "Найдено несколько одноимённых папок",
+                            "Введите числовой ID нужной папки вместо пути.", PortalField.Folder);
+                    found = Id(child.GetProperty("id").ToString());
+                }
+                return found;
+            });
+
+        internal async Task<string?> OpenChild(string parent, string title, bool create, CancellationToken stop)
         {
-            if (await Find(parent, title, stop) is { } existing) return existing;
+            string? existing = await Find(parent, title, stop);
+            if (existing != null || !create) return existing;
             string created;
             try
             {
-                using var result = await Send("folder/" + parent, stop, title);
-                created = Id(result.RootElement.GetProperty("response").GetProperty("id").ToString());
+                created = await Send(PortalStep.Create, "folder/" + parent, stop, data => Id(data.GetProperty("id").ToString()), title);
             }
-            catch (HttpRequestException e) when (e.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.Conflict)
+            catch (PortalIssue e) when (e.Status is HttpStatusCode.BadRequest or HttpStatusCode.Conflict)
             {
                 if (await Find(parent, title, stop) is { } concurrent) return concurrent;
                 throw;
             }
             // DocSpace permits identical names. Never silently choose between two concurrent creations.
             if (await Find(parent, title, stop) != created)
-                throw new InvalidDataException("Не удалось подтвердить новую папку. Проверьте её в DocSpace и укажите ID.");
+                throw new PortalIssue(PortalStep.Create, "Не удалось подтвердить новую папку",
+                    "Проверьте её в DocSpace и укажите ID.", PortalField.Folder);
             return created;
         }
 
         internal async Task<byte[]> Download(string id, CancellationToken stop)
         {
-            using var response = await Send($"file/{Id(id)}/presigneduri", stop);
-            Uri signed = new(portal, response.RootElement.GetProperty("response").GetString()!);
-            for (int attempt = 0; attempt < 5; attempt++)
+            Uri signed = await Send(PortalStep.Link, $"file/{Id(id)}/presigneduri", stop, data =>
             {
-                using var download = Request(HttpMethod.Get, signed);
-                using var data = await client.SendAsync(download, HttpCompletionOption.ResponseHeadersRead, stop);
-                int status = (int)data.StatusCode;
-                if (status is 301 or 302 or 303 or 307 or 308 && data.Headers.Location is { } location)
+                if (string.IsNullOrWhiteSpace(data.GetString())) throw new InvalidDataException();
+                return new Uri(portal, data.GetString()!);
+            });
+            HttpStatusCode? status = null;
+            try
+            {
+                for (int attempt = 0; attempt < 5; attempt++)
                 {
-                    signed = new Uri(signed, location);
-                    continue;
+                    status = null;
+                    using var download = Request(HttpMethod.Get, signed);
+                    using var data = await client.SendAsync(download, HttpCompletionOption.ResponseHeadersRead, stop);
+                    status = data.StatusCode;
+                    if ((int)status is 301 or 302 or 303 or 307 or 308 && data.Headers.Location is { } location)
+                    {
+                        signed = new Uri(signed, location);
+                        continue;
+                    }
+                    if (!data.IsSuccessStatusCode) throw PortalIssue.Http(PortalStep.Download, data.StatusCode);
+                    if (data.Content.Headers.ContentType?.MediaType == "text/html") throw new InvalidDataException();
+                    return await Read(data, Catalog.RecordLimit, stop);
                 }
-                return await Read(data, Catalog.RecordLimit, stop);
+                throw new InvalidDataException();
             }
-            throw new IOException("Не удалось получить файл DocSpace.");
+            catch (Exception error) when (!stop.IsCancellationRequested && error is not PortalIssue)
+            {
+                throw PortalIssue.From(error, PortalStep.Download, status);
+            }
         }
     }
 
@@ -394,17 +437,22 @@ internal sealed class PortalCloud(string portal, string folder, string authoriza
         int offset = 0;
         while (true)
         {
-            using var response = await _files.Send($"{_folder}?count=100&withSubFolders=false&startIndex={offset}", stop);
-            var contents = response.RootElement.GetProperty("response");
-            JsonElement files = contents.GetProperty("files");
-            foreach (JsonElement file in files.EnumerateArray())
+            int advance = await _files.Send(PortalStep.List, $"{_folder}?count=100&withSubFolders=false&startIndex={offset}", stop, contents =>
             {
-                string name = file.GetProperty("title").GetString()!;
-                if (Catalog.IsRecord(name)) result.TryAdd(name, Id(file.GetProperty("id").ToString()));
-            }
-            int count = files.GetArrayLength() + contents.GetProperty("folders").GetArrayLength();
-            if (count == 0 || offset + count >= contents.GetProperty("total").GetInt32()) return result;
-            offset += count;
+                if (Id(contents.GetProperty("current").GetProperty("id").ToString()) != _folder)
+                    throw new PortalIssue(PortalStep.List, "DocSpace вернул другую папку",
+                        "Проверьте ID папки в настройках подключения.", PortalField.Folder);
+                JsonElement files = contents.GetProperty("files");
+                foreach (JsonElement file in files.EnumerateArray())
+                {
+                    string name = file.GetProperty("title").GetString()!;
+                    if (Catalog.IsRecord(name)) result.TryAdd(name, Id(file.GetProperty("id").ToString()));
+                }
+                int count = files.GetArrayLength() + contents.GetProperty("folders").GetArrayLength();
+                return offset + count >= contents.GetProperty("total").GetInt32() ? 0 : count;
+            });
+            if (advance == 0) return result;
+            offset += advance;
         }
     }
 

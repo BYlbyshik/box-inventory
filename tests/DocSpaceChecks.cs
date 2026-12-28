@@ -15,7 +15,10 @@ internal static class DocSpaceChecks
         await CreatePath();
         await DirectFolder();
         await DuplicatesAndErrors();
-        Console.WriteLine("OK  DocSpace API keys, folder paths, duplicate names, pagination and signed downloads");
+        await ReadOnlyCheck();
+        await Diagnostics();
+        await DownloadErrors();
+        Console.WriteLine("OK  DocSpace read-only checks, safe diagnostics, API keys, folder paths, pagination and downloads");
     }
 
     private static async Task ExistingAndDownloads()
@@ -26,10 +29,12 @@ internal static class DocSpaceChecks
             ("GET 21?count=1&withSubFolders=false", Root(21)),
             ("GET 21?count=100&withSubFolders=false&startIndex=0", Json(new
             {
+                current = new { id = 21 },
                 files = new[] { new { title = "Other.txt", id = 12 } }, folders = new[] { new { id = 34 } }, total = 3
             })),
             ("GET 21?count=100&withSubFolders=false&startIndex=2", Json(new
             {
+                current = new { id = 21 },
                 files = new[] { new { title = Record, id = 33 } }, folders = Array.Empty<object>(), total = 3
             })),
             ("GET file/33/presigneduri", Json("https://cdn.example.test/start")),
@@ -92,26 +97,130 @@ internal static class DocSpaceChecks
 
         foreach (string path in new[] { "/root", "А//Б", "А/", ".", "..", "12/..", @"А\.\Б", " А|Б ", "A:B", "0", "03",
             "2147483648", "one\ntwo", new string('a', 166), string.Join("/", Enumerable.Repeat("x", 17)) })
-            await Reject(Login(path));
+            Require((await Reject(Login(path))).Field == PortalField.Folder);
         foreach (string key in new[] { "", "Bearer", "BEARER    ", "a b", "a\r\nh: other" })
-            await Reject(Login(key: key));
+            Require((await Reject(Login(key: key))).Field == PortalField.Key);
         foreach (string portal in new[] { "http://example.test", "https://name@example.test", Portal + "/api", Portal + "/api/..", Portal + "?a=2" })
-            await Reject(Login(portal: portal));
+            Require((await Reject(Login(portal: portal))).Field == PortalField.Portal);
         await Reject(Login(), "ID");
         await Reject(Login(), "ID");
-        await Reject(Login(), "создания");
+        var creation = await Reject(Login(), "создания");
+        Require(creation.Step == PortalStep.Create && creation.Status == HttpStatusCode.Forbidden);
         await Reject(Login(), "API-ключ");
-        await Reject(Login(), "ID");
+        Require((await Reject(Login())).Step == PortalStep.Folder);
         await Reject(Login("77"), "ID");
     }
 
-    private static async Task Reject(Task<CloudLogin> result, string? hint = null)
+    private static async Task ReadOnlyCheck()
+    {
+        var steps = new List<PortalStep>();
+        using var client = new HttpClient(new Script(
+            ("GET @my?count=1", Root(10)),
+            ("GET 10/subfolders", Children((21, "Коробки"))),
+            ("GET 21/subfolders", Children()),
+            ("GET 77?count=1&withSubFolders=false", Root(77))));
+        var missing = await PortalCloud.Check(Portal, Key, "Коробки/новая/папка", default, client, steps.Add);
+        Require(missing == null && steps.SequenceEqual([PortalStep.Input, PortalStep.Documents, PortalStep.Folder, PortalStep.Folder]));
+        var found = await PortalCloud.Check(Portal, Key, "77", default, client);
+        Require(found?.Folder == "77");
+        using var stop = new CancellationTokenSource();
+        stop.Cancel();
+        try { await PortalCloud.Check(Portal, Key, "", stop.Token, client); }
+        catch (OperationCanceledException) { return; }
+        throw new Exception("Cancellation was reported as a connection failure.");
+    }
+
+    private static async Task Diagnostics()
+    {
+        foreach (var (code, hint) in new (int, string)[]
+        {
+            (302, "перенаправил"), (401, "API-ключ"), (403, "доступа"), (404, "гостевой доступ"),
+            (429, "много запросов"), (500, "стороне сервера"), (503, "стороне сервера"), (504, "не успел")
+        })
+        {
+            using var client = new HttpClient(new Script(("GET @my?count=1", new HttpResponseMessage((HttpStatusCode)code)
+                { Content = new StringContent(Key), ReasonPhrase = Key })));
+            var failure = await Reject(PortalCloud.Check(Portal, Key, "", default, client), hint);
+            Require(failure.Step == PortalStep.Documents && failure.Stage.Contains($"HTTP {code}"));
+            if (code == 401) Require(failure.Field == PortalField.Key);
+        }
+        using var broken = new HttpClient(new Script(
+            ("GET @my?count=1", new HttpResponseMessage { Content = new StringContent($"<html>{Key}</html>") }),
+            ("GET @my?count=1", Json(new { unexpected = Key })),
+            ("GET 77?count=1&withSubFolders=false", new HttpResponseMessage(HttpStatusCode.NotFound)),
+            ("GET 77?count=100&withSubFolders=false&startIndex=0", new HttpResponseMessage(HttpStatusCode.Forbidden))));
+        for (int i = 0; i < 2; i++)
+        {
+            var malformed = await Reject(PortalCloud.Check(Portal, Key, "", default, broken), "Ответ");
+            Require(malformed.Status == HttpStatusCode.OK && malformed.Field == PortalField.Portal);
+        }
+        var folder = await Reject(PortalCloud.Check(Portal, Key, "77", default, broken), "ID");
+        Require(folder.Step == PortalStep.Folder && folder.Field == PortalField.Folder);
+        var list = await Reject(new PortalCloud(Portal, "77", "Bearer " + Key, broken).List(default), "чтение папки");
+        Require(list.Step == PortalStep.List);
+        using var wrong = new HttpClient(new Script(("GET 77?count=100&withSubFolders=false&startIndex=0", Root(78))));
+        var mismatch = await Reject(new PortalCloud(Portal, "77", "Bearer " + Key, wrong).List(default), "другую папку");
+        Require(mismatch.Field == PortalField.Folder && mismatch.Step == PortalStep.List);
+        foreach (var (exception, hint) in new (Exception, string)[]
+        {
+            (new HttpRequestException(HttpRequestError.NameResolutionError, Key), "DNS"),
+            (new HttpRequestException(HttpRequestError.SecureConnectionError, Key), "TLS"),
+            (new HttpRequestException(HttpRequestError.ConnectionError, Key), "Нет связи"),
+            (new TaskCanceledException(Key), "время ожидания")
+        })
+        {
+            using var client = new HttpClient(new Failure(exception));
+            var failure = await Reject(PortalCloud.Check(Portal, Key, "", default, client), hint);
+            Require(failure.Status == null && failure.Step == PortalStep.Documents);
+        }
+        var storage = PortalIssue.From(new IOException(Key), PortalStep.Save);
+        Require(storage.Hint.Contains("Windows") && !storage.Message.Contains(Key));
+        var cache = PortalIssue.From(new JsonException(Key), PortalStep.Local);
+        Require(cache.Title.Contains("данные базы") && !cache.Message.Contains(Key));
+    }
+
+    private static async Task DownloadErrors()
+    {
+        const string signed = "https://cdn.example.test/path?secret=" + Key;
+        using var client = new HttpClient(new Script(
+            ("GET file/1/presigneduri", new HttpResponseMessage(HttpStatusCode.Forbidden)),
+            ("GET file/1/presigneduri", Json(signed)),
+            ("GET " + signed, new HttpResponseMessage(HttpStatusCode.Unauthorized)),
+            ("GET file/1/presigneduri", Json(signed)),
+            ("GET " + signed, new HttpResponseMessage { Content = new StringContent(Key, null, "text/html") })));
+        var cloud = new PortalCloud(Portal, "77", "Bearer " + Key, client);
+        Require((await Reject(cloud.Download("1", default), "скачивание")).Step == PortalStep.Link);
+        var expired = await Reject(cloud.Download("1", default), "ссылку");
+        Require(expired.Step == PortalStep.Download && !expired.Message.Contains("API-ключ"));
+        Require((await Reject(cloud.Download("1", default), "скачивании")).Step == PortalStep.Download);
+
+        using var malformed = new HttpClient(new Script(
+            ("GET 77?count=100&withSubFolders=false&startIndex=0", Json(new
+            {
+                current = new { id = 77 },
+                files = new[] { new { title = Record, id = 1 } }, folders = Array.Empty<object>(), total = 1
+            })),
+            ("GET file/1/presigneduri", Json(signed)),
+            ("GET " + signed, new HttpResponseMessage { Content = new StringContent(Key) })));
+        var directory = Directory.CreateTempSubdirectory("inventory-docspace-");
+        try
+        {
+            var catalog = new Catalog(directory.FullName);
+            var result = catalog.Pull(new PortalCloud(Portal, "77", "Bearer " + Key, malformed), default);
+            Require((await Reject(result, "файл из DocSpace")).Step == PortalStep.Download);
+            Require(!directory.EnumerateFiles().Any());
+        }
+        finally { directory.Delete(); }
+    }
+
+    private static async Task<PortalIssue> Reject(Task result, string? hint = null)
     {
         try { await result; }
-        catch (Exception ex) when (ex is ArgumentException or InvalidDataException)
+        catch (PortalIssue issue)
         {
-            Require((hint == null || ex.Message.Contains(hint)) && !ex.Message.Contains(Key));
-            return;
+            Require((hint == null || issue.Message.Contains(hint)) && !issue.ToString().Contains(Key)
+                && !issue.Message.Contains("https://") && !issue.Stage.Contains(Key));
+            return issue;
         }
         throw new Exception("Invalid DocSpace configuration was accepted.");
     }
@@ -125,6 +234,12 @@ internal static class DocSpaceChecks
     private static void Require(bool ok)
     {
         if (!ok) throw new Exception("DocSpace request or response check failed.");
+    }
+
+    private sealed class Failure(Exception exception) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken stop) =>
+            Task.FromException<HttpResponseMessage>(exception);
     }
 
     private sealed class Script(params (string Expected, HttpResponseMessage Reply)[] steps) : HttpMessageHandler

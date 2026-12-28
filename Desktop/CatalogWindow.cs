@@ -23,6 +23,8 @@ internal sealed class CatalogWindow : Form
     private readonly Label _photoName = Caption("", AppFonts.Small, Tone.Muted);
     private readonly Label _photoEmpty = Caption("Фото не прикреплено", AppFonts.Small, Tone.Muted);
     private readonly Label _status = Caption("База не подключена", AppFonts.Small, Tone.Muted);
+    private readonly DeskButton _details = new("Подробнее", compact: true) { Visible = false, Margin = new Padding(6, 0, 8, 0) };
+    private PortalIssue? _portalIssue;
     private readonly Label _lastUpdated = Caption("", AppFonts.Small, Tone.Muted);
     private readonly Label _dot = Caption("●", AppFonts.Small, Tone.Muted);
     private readonly Label _emptyTitle = Caption("", AppFonts.Brand);
@@ -118,7 +120,8 @@ internal sealed class CatalogWindow : Form
         };
         _emptyAction.Click += async (_, _) =>
         {
-            if (_search.TextLength > 0) { _search.Clear(); _searchField.FocusEditor(); }
+            if (_search.Text.Trim().Length > 0) { _search.Clear(); _searchField.FocusEditor(); }
+            else if (_portalIssue != null) _details.PerformClick();
             else if (_login == null) ChooseAccount(_emptyAction);
             else if (_mesh != null) await EditBoxAsync(null);
             else await RefreshAsync();
@@ -414,16 +417,29 @@ internal sealed class CatalogWindow : Form
 
     private Control StatusBar()
     {
-        var footer = Grid(3, 1);
+        var footer = Grid(4, 1);
         footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 18));
         footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         _lastUpdated.AutoSize = true;
         _lastUpdated.Anchor = AnchorStyles.Right;
         _dot.AccessibleRole = AccessibleRole.None;
         footer.Controls.Add(_dot, 0, 0);
         footer.Controls.Add(_status, 1, 0);
-        footer.Controls.Add(_lastUpdated, 2, 0);
+        footer.Controls.Add(_details, 2, 0);
+        footer.Controls.Add(_lastUpdated, 3, 0);
+        _details.Click += async (_, _) =>
+        {
+            if (_portalIssue == null || _busy) return;
+            using var dialog = new PortalDetailsDialog(_palette, _portalIssue, _boxes.Count != 0);
+            _poll.Stop();
+            var answer = dialog.ShowDialog(this);
+            if (IsDisposed) return;
+            _poll.Start();
+            if (answer == DialogResult.Retry) await RefreshAsync();
+            else if (answer == DialogResult.OK) await ConnectPortal();
+        };
         return footer;
     }
 
@@ -564,7 +580,7 @@ internal sealed class CatalogWindow : Form
         dialog.ShowDialog(this);
     }
 
-    private void SetConnection(CloudLogin login)
+    private void SetConnection(CloudLogin login, bool save = false)
     {
         var catalog = new Catalog(login.Cache);
         var boxes = catalog.Read();
@@ -573,6 +589,9 @@ internal sealed class CatalogWindow : Form
         if (login.Mode == "mesh")
             mesh = new MeshNode(login.Token!, catalog, successful => MeshFinished(mesh!, catalog, successful));
         else cloud = CloudStorage.From(login);
+        if (save) login.Save();
+        _portalIssue = null;
+        _details.Visible = false;
         _mesh?.Dispose();
         _mesh = mesh;
         _cloud = cloud;
@@ -624,12 +643,11 @@ internal sealed class CatalogWindow : Form
         Busy(true);
         try
         {
-            using var entry = new PortalDialog(_palette, _login);
-            if (entry.ShowDialog(this) != DialogResult.OK || entry.Login is not { } login) return;
-            login.Save();
-            SetConnection(login);
+            using var entry = new PortalDialog(_palette, _login, login => SetConnection(login, save: true));
+            if (entry.ShowDialog(this) != DialogResult.OK) return;
+            SetStatus("DocSpace подключён. Загружаем каталог…");
         }
-        catch (Exception error) { SetStatus("Подключение. " + Explain(error)); return; }
+        catch (Exception error) { ShowPortalIssue(PortalIssue.From(error, PortalStep.Save)); return; }
         finally { if (!IsDisposed) Busy(false); }
         if (!IsDisposed) await RefreshAsync();
     }
@@ -723,15 +741,21 @@ internal sealed class CatalogWindow : Form
         if (_busy || _catalog == null || _cloud == null || IsDisposed) return;
         Catalog catalog = _catalog;
         CloudStorage cloud = _cloud;
-        Busy(true, "Синхронизация…");
+        Busy(true, _portalIssue == null ? "Синхронизация…" : null);
         try
         {
             var boxes = await Task.Run(() => catalog.Pull(cloud, _stop.Token), _stop.Token);
             if (IsDisposed) return;
-            if (!ReferenceEquals(_boxes, boxes)) { _boxes = boxes; ShowBoxes(); }
+            bool updateView = !ReferenceEquals(_boxes, boxes) || (_portalIssue != null && _boxes.Count == 0);
             string provider = _login?.Mode == "google" ? "Google Диск" : "DocSpace";
             SetStatus($"{provider}   ·   Просмотр и печать   ·   {_login?.Account}", online: true);
+            if (updateView) { _boxes = boxes; ShowBoxes(); }
             _lastUpdated.Text = $"Обновлено в {DateTime.Now:HH:mm}";
+        }
+        catch (Exception error) when (cloud is PortalCloud)
+        {
+            if (!IsDisposed && !_stop.IsCancellationRequested)
+                ShowPortalIssue(PortalIssue.From(error, PortalStep.Local));
         }
         catch (Exception error) { if (!IsDisposed) SetStatus("Показана последняя копия. " + Explain(error)); }
         finally { if (!IsDisposed) Busy(false); }
@@ -739,6 +763,7 @@ internal sealed class CatalogWindow : Form
 
     internal static string Explain(Exception error) => error switch
     {
+        PortalIssue issue => $"{issue.Stage} · {issue.Message}",
         HttpRequestException { StatusCode: System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden } =>
             "Проверьте права на облако и подключите аккаунт повторно.",
         HttpRequestException { StatusCode: { } status } => $"Облако ответило HTTP {(int)status}.",
@@ -749,15 +774,27 @@ internal sealed class CatalogWindow : Form
 
     private void SetStatus(string message, bool online = false)
     {
+        _portalIssue = null;
+        _details.Visible = false;
         _online = online;
         _status.Text = message;
         _tip.SetToolTip(_status, message);
         _dot.ForeColor = online ? _palette.Success : _palette.Muted;
     }
 
+    private void ShowPortalIssue(PortalIssue issue)
+    {
+        SetStatus($"DocSpace   ·   {issue.Title}" + (issue.Status is { } code ? $"   ·   HTTP {(int)code}" : ""));
+        _portalIssue = issue;
+        _details.Visible = true;
+        _tip.SetToolTip(_status, $"{issue.Stage}\n{issue.Message}");
+        if (_boxes.Count == 0) ShowBoxes();
+    }
+
     private void Busy(bool busy, string? message = null)
     {
         _busy = busy;
+        _details.Enabled = !busy;
         _sync.Enabled = !busy && (_cloud != null || _mesh != null);
         _welcome.Enabled = _account.Enabled = !busy;
         _newBox.Enabled = _editBox.Enabled = _addItem.Enabled = !busy;
@@ -802,7 +839,8 @@ internal sealed class CatalogWindow : Form
         _boxList.UpdateViewport();
         _updatingList = false;
         _catalogCount.Text = query.Length == 0 ? _boxes.Count.ToString() : $"{_boxList.Items.Count} / {_boxes.Count}";
-        _noBoxes.Text = query.Length == 0 ? "Пока нет коробок" : "Ничего не найдено";
+        _noBoxes.Text = query.Length != 0 ? "Ничего не найдено" :
+            _portalIssue == null ? "Пока нет коробок" : "Список недоступен";
         bool hasBoxes = _boxList.Items.Count > 0;
         _boxList.Parent!.Visible = hasBoxes;
         _noBoxes.Visible = !hasBoxes;
@@ -825,6 +863,12 @@ internal sealed class CatalogWindow : Form
                 : "Создайте коробку в мобильном приложении. Она появится после синхронизации.";
             _emptyAction.Text = filtered ? "Сбросить поиск" : _login == null ? "Подключить базу"
                 : _mesh != null ? "Создать коробку" : "Обновить";
+            if (!filtered && _portalIssue is { } issue)
+            {
+                _emptyTitle.Text = "Каталог не загружен";
+                _emptyNote.Text = $"{issue.Title}\n{issue.Stage}";
+                _emptyAction.Text = "Как исправить";
+            }
         }
         _title.Text = box?.Name ?? "";
         _place.Text = box?.Place is { Length: > 0 } place ? place : "Место не указано";

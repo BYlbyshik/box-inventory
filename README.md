@@ -79,3 +79,12 @@
 Android написан на Java, Windows — на C# и WinForms. [Сборка и тесты](docs/build.md) · [Сторонние библиотеки](docs/build.md#сторонние-библиотеки) · [Сообщить об ошибке](https://github.com/BYlbyshik/box-inventory/issues)
 
 В описании ошибки укажите платформу, версию и шаги для воспроизведения. Перед отправкой скриншотов скройте личные данные. Оставьте фразы Mesh, токены и архивы базы на своём устройстве.
+
+
+---
+
+## 🥔 [Бульба · каталог приложений](https://github.com/BYlbyshik/Bulba-Launcher)
+
+**[Скачать для Windows](https://github.com/BYlbyshik/Bulba-Launcher/releases/latest/download/Bulba-Launcher.exe) · [Скачать для Android](https://github.com/BYlbyshik/Bulba-Launcher/releases/latest/download/Bulba-Launcher.apk)**
+
+Устанавливайте и обновляйте приложения BYlbyshik из одного каталога. Отдельные загрузки по-прежнему доступны в релизах этого проекта.

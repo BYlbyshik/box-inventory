@@ -19,6 +19,8 @@ internal static class DocSpaceChecks
         await Diagnostics();
         await AccessReports();
         await DownloadErrors();
+        await RenewDownloadLinks();
+        Console.WriteLine("OK  Signed link renewal, cancellation, bounded retries and credential isolation");
         Console.WriteLine("OK  DocSpace read-only checks, safe diagnostics, API keys, folder paths, pagination and downloads");
     }
 
@@ -232,6 +234,10 @@ internal static class DocSpaceChecks
             ("GET file/1/presigneduri", Json(signed)),
             ("GET " + signed, new HttpResponseMessage(HttpStatusCode.Forbidden)),
             ("GET file/1/presigneduri", Json(signed)),
+            ("GET " + signed, new HttpResponseMessage(HttpStatusCode.Forbidden)),
+            ("GET file/1/presigneduri", Json(signed)),
+            ("GET " + signed, new HttpResponseMessage(HttpStatusCode.Unauthorized)),
+            ("GET file/1/presigneduri", Json(signed)),
             ("GET " + signed, new HttpResponseMessage(HttpStatusCode.Unauthorized)),
             ("GET file/1/presigneduri", Json(signed)),
             ("GET " + signed, new HttpResponseMessage { Content = new StringContent(Key, null, "text/html") })));
@@ -239,6 +245,8 @@ internal static class DocSpaceChecks
         Require((await Reject(cloud.Download("1", default), "скачивание")).Step == PortalStep.Link);
         var denied = await Reject(cloud.Download("1", default), "ссылку");
         Require(denied.LastSuccess == PortalStep.Link && denied.Folder == 77 && denied.Status == HttpStatusCode.Forbidden);
+        Require(denied.FileId == 1 && denied.Report.Contains("Файл · ID 1") && denied.Report.Contains("Другой сервер")
+            && denied.Report.Contains("Повтор после HTTP 403") && denied.Title.Contains("новую ссылку"));
         var expired = await Reject(cloud.Download("1", default), "ссылку");
         Require(expired.Step == PortalStep.Download && !expired.Message.Contains("API-ключ"));
         Require((await Reject(cloud.Download("1", default), "скачивании")).Step == PortalStep.Download);
@@ -260,6 +268,58 @@ internal static class DocSpaceChecks
             Require(!directory.EnumerateFiles().Any());
         }
         finally { directory.Delete(); }
+    }
+
+    private static async Task RenewDownloadLinks()
+    {
+        const string lookup = "GET file/33/presigneduri";
+        const string first = Portal + "/stream?ticket=" + Key;
+        const string second = "https://cdn.example.test/content?signature=renewed";
+        foreach (var status in new[] { HttpStatusCode.Unauthorized, HttpStatusCode.Forbidden, HttpStatusCode.Gone })
+        {
+            using var client = new HttpClient(new Script(
+                (lookup, Json(first)), ("GET " + first, new HttpResponseMessage(status)),
+                (lookup, Json(second)), ("GET " + second, new HttpResponseMessage { Content = new ByteArrayContent([9, 3]) })));
+            var cloud = new PortalCloud(Portal, "77", "Bearer " + Key, client);
+            Require((await cloud.Download("33", default)).SequenceEqual(new byte[] { 9, 3 }));
+        }
+
+        using var rejected = new HttpClient(new Script(
+            (lookup, Json(first)), ("GET " + first, new HttpResponseMessage(HttpStatusCode.Gone)),
+            (lookup, Json(second)), ("GET " + second, Redirect()),
+            ("GET https://cdn.example.test/end", ApiDenial()),
+            (lookup, Json(first)), ("GET " + first, ApiDenial()), (lookup, ApiDenial())));
+        var storage = new PortalCloud(Portal, "77", "Bearer " + Key, rejected);
+        var redirected = await Reject(storage.Download("33", default), "новую ссылку");
+        Require(redirected.Status == HttpStatusCode.Forbidden && redirected.Report.Contains("Переходов 1")
+            && redirected.Report.Contains("Повтор после HTTP 410") && !redirected.Report.Contains("renewed"));
+        var refused = await Reject(storage.Download("33", default), "скачивание");
+        Require(refused.Step == PortalStep.Link && refused.LastSuccess == null && refused.FileId == 33
+            && refused.Report.Contains("Повтор после HTTP 403"));
+
+        var limit = ApiDenial();
+        limit.Headers.Add("X-RateLimit-Remaining", "0");
+        var challenge = ApiDenial();
+        challenge.Headers.Add("cf-mitigated", "challenge");
+        var wait = ApiDenial();
+        wait.Headers.RetryAfter = new(TimeSpan.FromDays(2));
+        var html = new HttpResponseMessage(HttpStatusCode.Gone) { Content = new StringContent("<html>" + Key) };
+        foreach (var response in new[] { limit, challenge, wait, html,
+            new HttpResponseMessage(HttpStatusCode.NotFound), new HttpResponseMessage(HttpStatusCode.TooManyRequests) })
+        {
+            var script = new Script((lookup, Json(first)), ("GET " + first, response));
+            using var client = new HttpClient(script);
+            var issue = await Reject(new PortalCloud(Portal, "77", "Bearer " + Key, client).Download("33", default));
+            Require(script.Calls == 2 && issue.Step == PortalStep.Download && issue.Status == response.StatusCode
+                && !issue.Report.Contains("Повтор после") && issue.Report.Contains("Сервер портала"));
+        }
+
+        using var stop = new CancellationTokenSource();
+        var interrupted = new Script((lookup, Json(first)), ("GET " + first, ApiDenial())) { OnDownload = stop.Cancel };
+        using var cancelled = new HttpClient(interrupted);
+        try { await new PortalCloud(Portal, "77", "Bearer " + Key, cancelled).Download("33", stop.Token); }
+        catch (OperationCanceledException) { Require(interrupted.Calls == 2); return; }
+        throw new Exception("Cancellation after link refusal should prevent renewal.");
     }
 
     private static async Task<PortalIssue> Reject(Task result, string? hint = null)
@@ -298,16 +358,25 @@ internal static class DocSpaceChecks
     private sealed class Script(params (string Expected, HttpResponseMessage Reply)[] steps) : HttpMessageHandler
     {
         private int _index;
+        internal int Calls => _index;
+        internal Action? OnDownload { get; init; }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken stop)
         {
             string target = request.RequestUri!.AbsoluteUri;
             const string api = Portal + "/api/2.0/files/";
-            if (target.StartsWith(api, StringComparison.Ordinal))
+            bool apiRequest = target.StartsWith(api, StringComparison.Ordinal);
+            if (apiRequest)
             {
                 Require(request.Headers.Authorization?.ToString() == "Bearer " + Key);
                 target = target[api.Length..];
             }
-            else Require(request.Headers.Authorization == null);
+            else
+            {
+                Require(request.Headers.Authorization == null && !request.Headers.Contains("Cookie"));
+                OnDownload?.Invoke();
+            }
+            if (!apiRequest || target.EndsWith("/presigneduri", StringComparison.Ordinal))
+                Require(request.Headers.CacheControl is { NoCache: true, NoStore: true });
             if (request.Content != null)
             {
                 using var body = JsonDocument.Parse(await request.Content.ReadAsStringAsync(stop));

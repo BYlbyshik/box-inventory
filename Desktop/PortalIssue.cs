@@ -12,12 +12,19 @@ internal enum PortalField { None, Portal, Key, Folder }
 internal sealed class PortalTrace
 {
     internal int? Folder { get; private set; }
+    internal int? FileId { get; set; }
+    internal HttpStatusCode? PreviousStatus { get; set; }
+    internal bool External { get; set; }
+    internal int Redirects { get; set; }
     internal PortalStep? LastSuccess { get; set; }
     internal HttpStatusCode? Status { get; private set; }
     internal string? Format { get; private set; }
     internal string Reply => (Status == null ? "" : $"   ·   HTTP {(int)Status}") + (Format == null ? "" : "   ·   " + Format);
     internal bool RateLimited { get; private set; }
     internal bool Challenge { get; private set; }
+    internal bool WaitRequested { get; private set; }
+    internal bool CanRenew => Status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.Gone
+        && !RateLimited && !Challenge && !WaitRequested && Format != "HTML";
     internal int RetrySeconds { get; private set; }
     internal string RetryHint => RetrySeconds switch
     {
@@ -31,7 +38,8 @@ internal sealed class PortalTrace
         Folder = int.TryParse(folder, out var id) && id > 0 ? id : null;
         Status = null;
         Format = null;
-        RateLimited = Challenge = false;
+        External = RateLimited = Challenge = WaitRequested = false;
+        Redirects = 0;
         RetrySeconds = 0;
     }
 
@@ -50,13 +58,15 @@ internal sealed class PortalTrace
             null => null,
             _ => "Другой формат"
         };
-        if (Status is not (HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests)) return;
+        if (Status is not (HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.Gone
+            or HttpStatusCode.TooManyRequests)) return;
+        WaitRequested = response.Headers.Contains("Retry-After");
         var retry = response.Headers.RetryAfter;
         var delay = retry?.Delta ?? retry?.Date - DateTimeOffset.UtcNow;
         if (delay?.TotalSeconds is > 0 and <= 86400) RetrySeconds = (int)Math.Ceiling(delay.Value.TotalSeconds);
         RateLimited = Header("X-RateLimit-Remaining", "0") || Header("RateLimit-Remaining", "0");
         Challenge = Header("cf-mitigated", "challenge");
-        if (Status != HttpStatusCode.Forbidden || RateLimited || Challenge || response.Content.Headers.ContentLength == 0) return;
+        if (Status == HttpStatusCode.TooManyRequests || RateLimited || Challenge || response.Content.Headers.ContentLength == 0) return;
 
         // Some proxies omit or mislabel the media type. Inspect a short prefix only, never keep or display it.
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
@@ -96,11 +106,13 @@ internal sealed class PortalIssue(PortalStep step, string title, string hint,
     internal HttpStatusCode? Status { get; private set; } = status;
     internal string? Format { get; private set; }
     internal int? Folder { get; private set; }
+    internal int? FileId { get; private set; }
+    private string? _fileDetails;
     internal PortalStep? LastSuccess { get; private set; }
-    internal string Stage => Label(step) + (Folder == null ? "" : $"   ·   ID {Folder}")
+    internal string Stage => Label(step) + (FileId != null ? $"   ·   ID {FileId}" : Folder == null ? "" : $"   ·   ID {Folder}")
         + (Status == null ? "" : $"   ·   HTTP {(int)Status}") + (Format == null ? "" : "   ·   " + Format);
     private readonly DateTimeOffset _occurred = DateTimeOffset.Now;
-    internal string Report => ReportText(_occurred, step, Status, Format, Folder, LastSuccess, title, hint);
+    internal string Report => ReportText(_occurred, step, Status, Format, Folder, LastSuccess, title, hint, _fileDetails);
     internal string Progress => LastSuccess == null ? "" : $"Успешно · {Label(LastSuccess.Value)}";
 
     internal PortalIssue With(PortalTrace trace)
@@ -108,16 +120,29 @@ internal sealed class PortalIssue(PortalStep step, string title, string hint,
         Status ??= trace.Status;
         Format = trace.Format;
         Folder = trace.Folder;
+        FileId = trace.FileId;
+        if (FileId != null)
+        {
+            _fileDetails = $"Файл · ID {FileId}";
+            if (step == PortalStep.Download)
+            {
+                _fileDetails += Environment.NewLine + (trace.External ? "Другой сервер" : "Сервер портала");
+                if (trace.Redirects > 0) _fileDetails += $" · Переходов {trace.Redirects}";
+            }
+            if (trace.PreviousStatus is { } refused)
+                _fileDetails += Environment.NewLine + $"Повтор после HTTP {(int)refused}";
+        }
         LastSuccess = trace.LastSuccess;
         return this;
     }
 
     internal static string ReportText(DateTimeOffset occurred, PortalStep step, HttpStatusCode? status, string? format,
-        int? folder, PortalStep? previous, string title, string hint)
+        int? folder, PortalStep? previous, string title, string hint, string? fileDetails = null)
     {
         var lines = new List<string> { $"Коробки {AppUpdates.Installed} · Windows",
             occurred.ToString("dd.MM.yyyy HH:mm:ss zzz", System.Globalization.CultureInfo.InvariantCulture), $"DocSpace · {Label(step)}" };
         if (folder != null) lines.Add((step is PortalStep.Search or PortalStep.Create ? "Родительская папка" : "Папка") + $" · ID {folder}");
+        if (fileDetails != null) lines.Add(fileDetails);
         if (previous != null) lines.Add($"Успешно · {Label(previous.Value)}");
         if (status != null) lines.Add($"HTTP {(int)status}" + (format == null ? "" : " · " + format));
         lines.Add(title);
@@ -147,16 +172,17 @@ internal sealed class PortalIssue(PortalStep step, string title, string hint,
         {
             >= 300 and < 400 => Problem("Сервер перенаправил запрос",
                 "Укажите конечный HTTPS-адрес портала. Проверьте настройки прокси и входа в сеть.", PortalField.Portal),
-            403 when trace?.RateLimited == true => Problem("Лимит запросов исчерпан", trace.RetryHint),
-            403 when trace?.Challenge == true => Problem("Сервер требует проверку в браузере",
+            401 or 403 or 410 when trace?.RateLimited == true => Problem("Лимит запросов исчерпан", trace.RetryHint),
+            401 or 403 or 410 when trace?.Challenge == true => Problem("Сервер требует проверку в браузере",
                 "Сравните сеть и VPN на двух устройствах. Попросите администратора проверить правила защиты сервера."),
-            403 when trace?.Format == "HTML" && step == PortalStep.Download => Problem("Вместо файла пришла веб-страница",
-                "Обновите каталог для новой ссылки. Сравните сеть и VPN на устройствах, проверьте фильтры сервера файлов."),
+            401 or 403 or 410 when trace?.Format == "HTML" && step == PortalStep.Download => Problem("Вместо файла пришла веб-страница",
+                "DocSpace выдал ссылку. Проверьте сеть и фильтры сервера файлов по ID файла и времени сбоя."),
             403 when trace?.Format == "HTML" => Problem("Сервер вернул веб-страницу с отказом",
                 "Сравните сеть и VPN на устройствах. Проверьте адрес портала и правила прокси. Права ключа не подтверждены."),
-            403 when trace?.RetrySeconds > 0 => Problem("Сервер просит повторить позже", trace.RetryHint),
-            401 or 403 when step == PortalStep.Download => Problem("Сервер отклонил ссылку на файл",
-                "Срок ссылки мог истечь. Обновите каталог, чтобы получить новую ссылку."),
+            401 or 403 or 410 when trace?.WaitRequested == true => Problem("Сервер просит повторить позже", trace.RetryHint),
+            401 or 403 or 410 when step == PortalStep.Download => Problem(
+                trace?.PreviousStatus == null ? "Сервер отклонил ссылку на файл" : "Сервер отклонил и новую ссылку",
+                "DocSpace выдал ссылку. Передайте администратору ID файла и время сбоя для проверки доступа и журнала сервера."),
             401 => Problem("Сервер не принял API-ключ",
                 "Проверьте, что ключ создан на этом портале и ещё действует. Вставьте ключ целиком.", PortalField.Key),
             403 when trace?.Format != "JSON" => Problem("Запрос отклонён без пояснения причины",

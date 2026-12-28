@@ -232,8 +232,11 @@ internal sealed class DriveCloud(string clientId, string clientSecret, string re
 internal sealed class PortalCloud(string portal, string folder, string authorization, HttpClient? transport = null) : CloudStorage
 {
     internal const string DefaultFolder = "Коробки";
+    // The portal's credentials are for API calls only, including when a download uses the same host.
+    private static readonly HttpClient PortalHttp = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
+        { Timeout = TimeSpan.FromSeconds(30) };
     private readonly Uri _host = ParsePortal(portal);
-    private FilesApi Start() => new(_host, authorization, transport ?? Http);
+    private FilesApi Start() => new(_host, authorization, transport ?? PortalHttp);
     private readonly string _folder = Id(folder);
 
     private static Uri ParsePortal(string address)
@@ -322,7 +325,7 @@ internal sealed class PortalCloud(string portal, string folder, string authoriza
         var host = ParsePortal(address);
         var auth = Authorization(apiKey);
         var parts = FolderParts(path);
-        var api = new FilesApi(host, auth, transport ?? Http, progress, trace);
+        var api = new FilesApi(host, auth, transport ?? PortalHttp, progress, trace);
         bool byId = parts[0].All(char.IsAsciiDigit);
         if (byId && (!int.TryParse(parts[0], out int id) || id < 1 || id.ToString() != parts[0]))
             throw new PortalIssue(PortalStep.Input, "Проверьте ID папки",
@@ -364,6 +367,7 @@ internal sealed class PortalCloud(string portal, string folder, string authoriza
             {
                 var url = new Uri(portal, "api/2.0/files/" + path);
                 using var request = Request(newTitle == null ? HttpMethod.Get : HttpMethod.Post, url, authorization);
+                if (step == PortalStep.Link) BypassCache(request);
                 if (newTitle != null)
                     request.Content = new StringContent(JsonSerializer.Serialize(new { title = newTitle }), Encoding.UTF8, "application/json");
                 using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, stop);
@@ -420,9 +424,31 @@ internal sealed class PortalCloud(string portal, string folder, string authoriza
             return created;
         }
 
+        private static void BypassCache(HttpRequestMessage request)
+        {
+            request.Headers.CacheControl = new() { NoCache = true, NoStore = true };
+        }
+
         internal async Task<byte[]> Download(string folderId, string id, CancellationToken stop)
         {
-            Uri signed = await Send(PortalStep.Link, $"file/{Id(id)}/presigneduri", stop, data =>
+            _trace.FileId = int.Parse(Id(id));
+            try
+            {
+                return await DownloadOnce(folderId, id, stop);
+            }
+            catch (PortalIssue error) when (error.Step == PortalStep.Download &&
+                _trace.CanRenew && !stop.IsCancellationRequested)
+            {
+                // Retry a rejected temporary URL once. Never replay a failed authenticated API call.
+                _trace.PreviousStatus = error.Status;
+                _trace.LastSuccess = null;
+                return await DownloadOnce(folderId, id, stop);
+            }
+        }
+
+        private async Task<byte[]> DownloadOnce(string folderId, string id, CancellationToken stop)
+        {
+            Uri signed = await Send(PortalStep.Link, $"file/{id}/presigneduri", stop, data =>
             {
                 if (string.IsNullOrWhiteSpace(data.GetString())) throw new InvalidDataException();
                 return new Uri(portal, data.GetString()!);
@@ -431,10 +457,15 @@ internal sealed class PortalCloud(string portal, string folder, string authoriza
             {
                 for (int attempt = 0; attempt < 5; attempt++)
                 {
+                    stop.ThrowIfCancellationRequested();
                     _trace.Begin(folderId);
+                    _trace.External = !portal.Authority.Equals(signed.Authority, StringComparison.OrdinalIgnoreCase);
+                    _trace.Redirects = attempt;
                     using var download = Request(HttpMethod.Get, signed);
+                    BypassCache(download);
                     using var data = await client.SendAsync(download, HttpCompletionOption.ResponseHeadersRead, stop);
                     await _trace.Observe(data, stop);
+                    stop.ThrowIfCancellationRequested();
                     if ((int)data.StatusCode is 301 or 302 or 303 or 307 or 308 && data.Headers.Location is { } location)
                     {
                         signed = new Uri(signed, location);

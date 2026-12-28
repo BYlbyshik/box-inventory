@@ -928,6 +928,8 @@ public final class MainActivity extends Activity {
             syncStatus = ui.text(syncMessage(), 14, ui.muted, false);
             ui.add(status, syncStatus, 5);
             ui.add(status, ui.button("Синхронизировать сейчас", true, this::syncNow), 11);
+            if (sync.portalConnected()) ui.add(status, ui.action("Диагностика DocSpace",
+                    R.drawable.ic_search, false, this::diagnoseDocSpace), 7);
             ui.add(status, ui.button("Отключить", false, () ->
                     new AlertDialog.Builder(this).setTitle("Отключить синхронизацию?")
                             .setMessage("Коробки останутся доступны на этом телефоне.")
@@ -1027,8 +1029,42 @@ public final class MainActivity extends Activity {
         return dialog;
     }
 
-    private void docResult(String title, String detail, String hint, boolean success,
-                           String secondary, Runnable back, String primary, Runnable next) {
+    private void diagnoseDocSpace() {
+        DocSpaceIssue latest = sync.portalIssue();
+        if (latest != null) {
+            docResult(latest.info, "Последний сбой синхронизации · " + latest.info.time, "Закрыть", null,
+                    "Проверить чтение", this::checkSavedFolder);
+        } else checkSavedFolder();
+    }
+
+    private void checkSavedFolder() {
+        work(null, "Проверяем чтение папки…", sync::checkSavedFolder,
+                report -> docResult(report, "", null, null, "Готово", null),
+                error -> {
+                    if (error instanceof DocSpaceIssue)
+                        syncFailure((DocSpaceIssue) error, this::checkSavedFolder, false);
+                    else notice("Не удалось проверить сохранённую папку.");
+                });
+    }
+
+    private String currentNetwork() {
+        try {
+            android.net.ConnectivityManager manager = getSystemService(android.net.ConnectivityManager.class);
+            android.net.NetworkCapabilities network = manager.getNetworkCapabilities(manager.getActiveNetwork());
+            if (network == null) return "Нет активной сети";
+            String type = network.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ? "Wi-Fi"
+                    : network.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) ? "Мобильная"
+                    : network.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) ? "Ethernet" : "Другая";
+            return type + (network.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) ? " · VPN" : "");
+        } catch (RuntimeException unavailable) {
+            return "Неизвестно";
+        }
+    }
+
+    private void docResult(DocSpaceReport report, String context, String secondary, Runnable back,
+                           String primary, Runnable next) {
+        boolean success = report.success;
+        String title = report.title, detail = report.detail, hint = report.hint;
         LinearLayout content = ui.column();
         ui.pad(content, 20, 20);
         int tone = success ? (ui.dark ? 0xFF75DBBC : 0xFF116C51) : (ui.dark ? 0xFFFFB598 : 0xFF9E3D18);
@@ -1036,12 +1072,34 @@ public final class MainActivity extends Activity {
         ui.prefix(label, success ? R.drawable.ic_check : R.drawable.ic_warning, tone, 20);
         ui.add(content, label, 0);
         ui.add(content, ui.text(title, 23, ui.ink, true), 10);
+        if (!context.isEmpty()) ui.add(content, ui.text(context, 14, ui.muted, false), 6);
         TextView steps = ui.text(detail, 15, ui.ink, true);
         steps.setLineSpacing(ui.dp(4), 1);
         steps.setBackground(ui.shape(ui.surface, 12));
         ui.pad(steps, 13, 12);
         ui.add(content, steps, 14);
         ui.add(content, ui.text(hint, 15, ui.muted, false), 12);
+        LinearLayout compare = panel(ui.soft, 14);
+        ui.pad(compare, 13, 11);
+        ui.add(compare, ui.text("Сверьте на двух устройствах", 14, ui.accent, true), 0);
+        if (!report.comparison.isEmpty()) ui.add(compare, ui.text(report.comparison, 14, ui.ink, false), 5);
+        String network = currentNetwork();
+        ui.add(compare, ui.text("Сеть сейчас · " + network, 14, ui.ink, false), 2);
+        ui.add(content, compare, 13);
+        Button copy = ui.action("Скопировать отчёт", R.drawable.ic_copy, false, () -> {
+            String safe = report.report(BuildConfig.VERSION_NAME, android.os.Build.VERSION.SDK_INT, network);
+            try {
+                getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("Диагностика DocSpace", safe));
+                notice("Отчёт скопирован");
+            } catch (RuntimeException unavailable) {
+                notice("Не удалось скопировать отчёт.");
+            }
+        });
+        copy.setBackground(ui.touch(Color.TRANSPARENT, 12, 0));
+        ui.add(content, copy, 6);
+        TextView privacy = ui.text("Без адреса портала, ключа и его метки", 12, ui.muted, false);
+        privacy.setGravity(Gravity.CENTER_HORIZONTAL);
+        ui.add(content, privacy, 0);
         LinearLayout actions = ui.row();
         ui.add(content, actions, 18);
         Dialog dialog = docWindow(content, title);
@@ -1051,18 +1109,16 @@ public final class MainActivity extends Activity {
         }), 0);
         ui.equal(actions, ui.button(primary, true, () -> {
             dialog.dismiss();
-            next.run();
+            if (next != null) next.run();
         }), secondary == null ? 0 : 8);
     }
 
     private void syncFailure(DocSpaceIssue issue, Runnable retry, boolean first) {
-        String hint = first ? "Подключение сохранено. Первая синхронизация не завершена.\n\n" + issue.hint : issue.hint;
+        String context = first ? "Подключение сохранено. Первая синхронизация не завершена." : "";
         if (issue.needsKey()) {
-            docResult(issue.title, issue.detail, hint, false, "Закрыть", null,
-                    "Ввести ключ", () -> docForm(DocAction.SYNC));
+            docResult(issue.info, context, "Закрыть", null, "Ввести ключ", () -> docForm(DocAction.SYNC));
         } else {
-            docResult(issue.title, issue.detail, hint, false, "Настройки", () -> docForm(DocAction.SYNC),
-                    "Повторить", retry);
+            docResult(issue.info, context, "Настройки", () -> docForm(DocAction.SYNC), "Повторить", retry);
         }
     }
 
@@ -1135,11 +1191,12 @@ public final class MainActivity extends Activity {
                     syncFailure(issue, this::syncNow, true);
                     return;
                 }
-                EditText focus = issue.needsKey() ? key : issue.status == 403 || issue.status == 404
+                EditText focus = issue.needsKey() ? key : issue.status == 404
                         || error instanceof DocSpacePath.Problem || issue.step == DocSpaceIssue.Step.CREATE ? target : portal;
-                docResult(issue.title, issue.detail, issue.hint, false, checking ? "Повторить" : null,
+                docResult(issue.info, "", checking ? "Повторить" : null,
                         check::performClick, "Исправить", () -> {
-                            if (issue.needsKey() || issue.status == 403 || issue.status == 404 ||
+                            if (issue.status == 403 || issue.status == 429) return;
+                            if (issue.needsKey() || issue.status == 404 ||
                                     error instanceof DocSpacePath.Problem || error instanceof java.net.UnknownHostException) {
                                 fieldError(focus, focus == key ? keyError : focus == target ? targetError : portalError, issue.title);
                                 return;
@@ -1151,12 +1208,8 @@ public final class MainActivity extends Activity {
             if (checking) {
                 work(client, "Проверяем DocSpace…", () -> client.check(id), found -> {
                     String missing = action == DocAction.SYNC ? "при подключении" : "при загрузке";
-                    docResult(found == null ? "Папку нужно создать" : "Папка доступна",
-                            "Портал ответил · Ключ принят\n" + (found == null
-                                    ? "Путь найден не полностью" : "Чтение разрешено · ID " + found),
-                            (found == null ? "Создадим недостающие папки " + missing + ", если разрешена запись. " : "")
-                                    + "Право записи не проверялось. Данные и настройки не изменились.",
-                            true, "Назад", null, action.button, submit::performClick);
+                    String context = found != null ? "" : "Недостающие папки будут созданы " + missing + ", если разрешена запись.";
+                    docResult(client.success(found), context, "Назад", null, action.button, submit::performClick);
                 }, onFailure);
             } else if (action == DocAction.SYNC) {
                 confirmConnection(() -> work(client, "Подключаем DocSpace…", () -> {

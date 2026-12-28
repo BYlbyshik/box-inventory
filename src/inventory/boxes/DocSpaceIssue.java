@@ -26,13 +26,54 @@ final class DocSpaceIssue extends IOException {
     final int status;
     final String title, detail, hint;
 
+    final DocSpaceReport info;
+
     private DocSpaceIssue(Step step, int status, String title, String source, String hint) {
-        super(title);
+        this(step, status, new DocSpaceReport(title,
+                step.label + "\n" + source + (status > 0 ? " · HTTP " + status : ""), hint, "", false));
+    }
+
+    private DocSpaceIssue(Step step, int status, DocSpaceReport info) {
+        super(info.title);
         this.step = step;
         this.status = status;
-        this.title = title;
-        this.detail = step.label + "\n" + source + (status > 0 ? " · HTTP " + status : "");
-        this.hint = hint;
+        this.info = info;
+        title = info.title;
+        detail = info.detail;
+        hint = info.hint;
+    }
+
+    String report(String version, int sdk, String network) {
+        return info.report(version, sdk, network);
+    }
+
+    static DocSpaceIssue describe(DocSpaceTrace trace, Exception error, String comparison) {
+        if (error instanceof DocSpaceIssue) return (DocSpaceIssue) error;
+        DocSpaceIssue issue = describe(trace.step, error, trace.code);
+        int code = issue.status;
+        boolean download = issue.step == Step.DOWNLOAD;
+        String reply = download ? "Сервер файлов ответил" : "Сервер ответил";
+        // Never attribute the re-read of a parent to the original failed POST.
+        if (issue.step != trace.step)
+            return new DocSpaceIssue(issue.step, code, new DocSpaceReport(issue.title,
+                    issue.detail, issue.hint, comparison, false));
+        if (code == 429 || (code == 403 && trace.limit)) {
+            issue = new DocSpaceIssue(issue.step, code, "Исчерпан лимит запросов", reply, trace.retryHint());
+        } else if (code == 403 && trace.challenge) {
+            issue = new DocSpaceIssue(issue.step, code, "Сервер требует проверку в браузере", reply,
+                    "Сравните сеть и VPN на телефонах. Попросите администратора проверить правила защиты для запросов приложения.");
+        } else if (code == 403 && trace.type.equals("HTML")) {
+            issue = new DocSpaceIssue(issue.step, code, "Сервер вернул страницу отказа", reply, download
+                    ? "Повторите скачивание по новой ссылке. Если отказ повторится, проверьте сеть и доступ к серверу файлов."
+                    : "Сравните сеть и VPN на телефонах. Проверьте адрес портала и правила прокси. По странице отказа нельзя определить права ключа.");
+        } else if (code == 403 && trace.retrySeconds > 0) {
+            issue = new DocSpaceIssue(issue.step, code, "Сервер просит подождать", reply, trace.retryHint());
+        } else if (code == 403 && !download && !trace.type.equals("JSON")) {
+            issue = new DocSpaceIssue(issue.step, code, "Сервер запретил запрос", reply,
+                    "Причина отказа не указана. Сравните метку ключа и ID папки. Повторите проверку на обоих телефонах в одной сети.");
+        }
+        String detail = trace.detail(issue.detail);
+        return new DocSpaceIssue(issue.step, code, new DocSpaceReport(issue.title, detail, issue.hint, comparison, false));
     }
 
     boolean needsKey() {
@@ -105,12 +146,19 @@ final class DocSpaceIssue extends IOException {
             return new DocSpaceIssue(step, code, "Портал не принял API-ключ", reply,
                     "Вставьте ключ целиком. Проверьте, что он создан на этом портале, действует и не отозван.");
         if (code == 403) {
+            if (step == Step.ROOT)
+                return new DocSpaceIssue(step, code, "Нет доступа к «Моим документам»", reply,
+                        "Если база в общей комнате, введите ID папки с рабочего устройства. Проверьте доступ ключа к файлам.");
+            if (step == Step.SEARCH)
+                return new DocSpaceIssue(step, code, "Запрещён просмотр подпапок", reply,
+                        "Попробуйте ID нужной папки с рабочего устройства. Проверьте доступ к родительской папке и комнате.");
             String operation = step == Step.CREATE ? "создание папки" : step == Step.UPLOAD ? "загрузку файла"
-                    : step == Step.LINK ? "скачивание файла" : "чтение папки";
+                    : step == Step.LINK ? "получение ссылки" : "чтение папки";
             boolean write = step == Step.CREATE || step == Step.UPLOAD;
-            return new DocSpaceIssue(step, code, "Нет прав на " + operation, reply, write
+            return new DocSpaceIssue(step, code, "Сервер запретил " + operation, reply, write
                     ? "Проверьте право записи для файлов и папок у ключа и право добавлять данные в эту папку."
-                    : "Проверьте права ключа на чтение файлов и папок, а также доступ пользователя к этому разделу.");
+                    : step == Step.LINK ? "Проверьте право скачивать файлы из этой комнаты и доступ к самому файлу."
+                    : "Сверьте ID папки с рабочим телефоном. Проверьте право чтения у ключа и доступ пользователя к этой папке.");
         }
         if (code == 404) {
             if (step == Step.ROOT)

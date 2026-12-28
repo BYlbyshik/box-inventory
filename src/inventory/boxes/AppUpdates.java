@@ -1,6 +1,8 @@
 package inventory.boxes;
 
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -28,7 +30,7 @@ final class AppUpdates {
     private ImageButton gear;
     private View dot;
     private TextView status;
-    private Button download, check;
+    private Button download, check, report;
     private static boolean checking; // Accessed only on the main thread, including after a theme change.
 
     AppUpdates(Activity activity, InventoryViews ui) {
@@ -50,7 +52,7 @@ final class AppUpdates {
         gear = null;
         dot = null;
         status = null;
-        download = check = null;
+        download = check = report = null;
     }
 
     FrameLayout settingsButton(Runnable open) {
@@ -94,6 +96,8 @@ final class AppUpdates {
         ui.add(card, download, 6);
         check = ui.button("Проверить обновления", false, this::check);
         ui.add(card, check, 7);
+        report = ui.action("Скопировать отчёт", R.drawable.ic_copy, false, this::copyReport);
+        ui.add(card, report, 7);
         Button history = ui.button("История версий ↗", false, () -> open(GitHubRelease.RELEASES));
         history.setBackground(ui.touch(0, 12, 0));
         ui.add(card, history, 3);
@@ -111,7 +115,8 @@ final class AppUpdates {
             gear.setTooltipText(label);
         }
         if (status == null) return;
-        String error = prefs.getString("error", "");
+        String error = prefs.getString("issue", "");
+        report.setVisibility(checking || error.isEmpty() ? View.GONE : View.VISIBLE);
         String message = latest.isEmpty() ? "Проверьте наличие новой версии" : "Установлена актуальная версия";
         if (!error.isEmpty()) message = error;
         if (available) message = "Доступна версия " + latest + (error.isEmpty() ? "" : "\n" + error);
@@ -131,11 +136,11 @@ final class AppUpdates {
         new Thread(() -> {
             SharedPreferences.Editor result = prefs.edit();
             try {
-                result.putString("latest", GitHubRelease.fetch()).remove("error");
+                result.putString("latest", GitHubRelease.fetch()).remove("issue");
             } catch (GitHubRelease.Unavailable error) {
-                result.putString("error", error.getMessage());
+                result.putString("issue", error.getMessage());
             } catch (Exception error) {
-                result.putString("error", "Не удалось проверить GitHub. Проверьте сеть и повторите.");
+                result.putString("issue", "Не удалось проверить GitHub. Проверьте сеть и повторите.");
             }
             activity.runOnUiThread(() -> {
                 checking = false;
@@ -143,6 +148,19 @@ final class AppUpdates {
                 result.putLong("completed", System.currentTimeMillis()).apply();
             });
         }, "GitHub release check").start();
+    }
+
+    private void copyReport() {
+        String issue = prefs.getString("issue", "");
+        if (issue.isEmpty() || checking) return;
+        String time = java.text.DateFormat.getDateTimeInstance().format(new java.util.Date(prefs.getLong("completed", 0)));
+        String text = "Коробки · Android " + VERSION + "\nПроверка обновлений GitHub · " + time + "\n" + issue;
+        try {
+            activity.getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("Обновления GitHub", text));
+            Toast.makeText(activity, "Отчёт скопирован", Toast.LENGTH_SHORT).show();
+        } catch (RuntimeException unavailable) {
+            Toast.makeText(activity, "Не удалось скопировать отчёт.", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void download() {

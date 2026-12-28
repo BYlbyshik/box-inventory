@@ -14,7 +14,33 @@ public final class ReleaseChecks {
         } catch (GitHubRelease.Unavailable correct) { }
     }
 
+    private static void issues() {
+        long now = 1760000000;
+        String reset = Long.toString(now + 600);
+        String secret = "Secret-portal-10.0.0.1";
+        String denied = "{\"message\":\"" + secret + "\"}";
+        String refusal = GitHubRelease.responseIssue(403, "", denied, "5", reset, secret, now);
+        require(refusal.contains("403") && refusal.contains("запрещён") && !refusal.contains("Лимит")
+                && !refusal.contains(secret) && !refusal.contains("после"));
+        String limit = GitHubRelease.responseIssue(403, "", denied, "0", reset, secret, now);
+        require(limit.contains("Лимит") && limit.contains("после") && !limit.contains(secret));
+        String secondary = "{\"message\":\"You have exceeded a secondary rate limit. " + secret + "\"}";
+        require(GitHubRelease.responseIssue(403, "", secondary, null, null, "60", now).contains("после"));
+        String date = "Fri, 10 Oct 2025 09:00:00 GMT";
+        require(GitHubRelease.responseIssue(403, "", denied, null, null, date, now).contains("после"));
+        String html = "<html>" + secret;
+        for (int code : new int[]{200, 403}) {
+            String result = GitHubRelease.responseIssue(code, "text/html", html, null, null, null, now);
+            require(result.contains("веб-страница") && !result.contains(secret) && !result.contains("Лимит"));
+        }
+        require(GitHubRelease.responseIssue(200, "", html, null, null, null, now).contains("веб-страница"));
+        require(GitHubRelease.responseIssue(429, "", "", "0", "9999999999999999999999", "", now).contains("Лимит"));
+        require(GitHubRelease.responseIssue(200, "", "{}", "0", reset, null, now) == null);
+        System.out.println("OK  Android GitHub denial, HTML, retry headers and safe rate-limit diagnostics");
+    }
+
     public static void main(String[] args) throws Exception {
+        issues();
         require(GitHubRelease.newer("1.10.0", "1.9.9"));
         require(GitHubRelease.newer("2.0.0", "1.99.99"));
         require(!GitHubRelease.newer("1.7.0", "1.7.0"));

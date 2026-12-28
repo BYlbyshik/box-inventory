@@ -12,7 +12,7 @@ $d8 = Join-Path $Sdk 'build-tools/36.1.0/d8.bat'
 $repo = Split-Path $PSScriptRoot
 $work = Join-Path $repo 'build/docspace-http'
 New-Item -ItemType Directory -Force "$work/classes", "$work/dex" | Out-Null
-$files = 'CloudStorage','DocSpace','DocSpaceIssue','DocSpacePath','Inventory','InventoryFiles','SyncJournal','GitHubRelease' |
+$files = 'CloudStorage','DocSpace','DocSpaceIssue','DocSpaceReport','DocSpaceTrace','DocSpacePath','Inventory','InventoryFiles','SyncJournal','GitHubRelease' |
     ForEach-Object { "$repo/src/inventory/boxes/$_.java" }
 javac --release 11 -encoding UTF-8 -cp $jar -d "$work/classes" $files "$PSScriptRoot/android/DocSpaceHttpChecks.java" "$PSScriptRoot/android/ReleaseChecks.java"
 jar -cf "$work/tests.jar" -C "$work/classes" .

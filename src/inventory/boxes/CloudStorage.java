@@ -153,6 +153,7 @@ interface CloudStorage {
 
         private JSONObject page(int offset, int limit) throws Exception {
             client.begin(DocSpaceIssue.Step.LIST);
+            client.trace.folder(folder);
             URI page = client.portal.resolve("api/2.0/files/" + folder + "?count=" + limit + "&withSubFolders=false&startIndex=" + offset);
             JSONObject listing = client.getJson(page).getJSONObject("response");
             if (!folder.equals(DocSpacePath.numericId(listing.getJSONObject("current").getString("id")))) {
@@ -166,6 +167,7 @@ interface CloudStorage {
             listing.getJSONArray("files");
             listing.getJSONArray("folders");
             listing.getInt("total");
+            client.trace.passed = DocSpaceIssue.Step.LIST.label;
         }
 
         @Override public Map<String, String> list() throws Exception {
@@ -180,7 +182,9 @@ interface CloudStorage {
                     if (id != null) result.putIfAbsent(id, DocSpacePath.numericId(file.getString("id")));
                 }
                 int count = files.length() + listing.getJSONArray("folders").length();
-                if (count == 0 || offset + count >= listing.getInt("total")) return result;
+                int total = listing.getInt("total");
+                client.trace.passed = DocSpaceIssue.Step.LIST.label;
+                if (count == 0 || offset + count >= total) return result;
                 offset += count;
             }
         }

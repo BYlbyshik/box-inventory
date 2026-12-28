@@ -131,6 +131,27 @@ final class SyncController {
         if (mode.equals("mesh")) return showingMeshCatalog();
         return mode.equals("docspace") || mode.equals("google");
     }
+    boolean portalConnected() { return saved("mode", "").equals("docspace"); }
+
+    DocSpaceReport checkSavedFolder() throws DocSpaceIssue {
+        final DocSpace client;
+        final String folder;
+        synchronized (network) {
+            try {
+                if (!portalConnected()) throw new AccessRequired();
+                folder = DocSpacePath.numericId(pendingFolder());
+                client = new DocSpace(CloudStorage.Portal.portalAddress(portal()), portalAuthorization());
+            } catch (Exception failure) {
+                throw DocSpaceIssue.describe(DocSpaceIssue.Step.SETTINGS, failure);
+            }
+        }
+        try {
+            return client.success(client.check(folder));
+        } catch (Exception failure) {
+            throw client.issue(failure);
+        }
+    }
+
     boolean meshConnected() { return saved("mode", "").equals("mesh") && showingMeshCatalog(); }
     boolean hasMeshCatalog() { return Boolean.TRUE.equals(settings.getAll().get("meshInitialized")); }
     boolean showingMeshCatalog() { return saved("activeMeshCatalog", "").matches("[0-9a-f]{64}"); }

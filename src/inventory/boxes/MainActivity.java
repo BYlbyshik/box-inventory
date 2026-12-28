@@ -858,8 +858,8 @@ public final class MainActivity extends Activity {
                 () -> { if (sync.hasMeshCatalog()) meshForm(); else confirmConnection(this::meshForm); });
         option("Google Диск", "Один аккаунт Google на всех устройствах", R.drawable.ic_cloud,
                 () -> confirmConnection(this::googleConnect));
-        option("ONLYOFFICE DocSpace", "Общая папка на вашем портале", R.drawable.ic_folder,
-                () -> confirmConnection(() -> docSyncForm(false)));
+        option("ONLYOFFICE DocSpace", "API-ключ и папка на вашем портале", R.drawable.ic_folder,
+                () -> docForm(DocAction.SYNC));
         option("Резервные копии", "Сохранить архив с фотографиями", R.drawable.ic_archive, () -> navigate("backups"));
     }
 
@@ -916,54 +916,97 @@ public final class MainActivity extends Activity {
                 () -> { sync.connectDrive(token); return sync.load(); }, this::reloaded);
     }
 
-    private void docSyncForm(boolean byToken) {
+    private enum DocAction {
+        SYNC("Подключить DocSpace", "Подключить"),
+        UPLOAD("Копия в DocSpace", "Загрузить"),
+        RESTORE("Копия из DocSpace", "Далее");
+
+        final String title, button;
+        DocAction(String title, String button) { this.title = title; this.button = button; }
+    }
+
+    private void docForm(DocAction action) {
+        android.content.SharedPreferences prefs = getPreferences(MODE_PRIVATE);
+        boolean backup = action != DocAction.SYNC;
+        boolean restore = action == DocAction.RESTORE;
+        String oldPortal = backup ? prefs.getString("docPortal", sync.portal()) : sync.portal();
+        String path = backup ? prefs.getString("docFolder", sync.folderPath()) : sync.folderPath();
+        if (path.isEmpty()) path = DocSpacePath.DEFAULT;
         LinearLayout form = ui.column();
         ui.pad(form, 20, 6);
-        EditText portal = ui.field("https://имя.onlyoffice.com", sync.portal(), 240);
-        EditText folder = ui.field("ID общей папки", sync.pendingFolder(), 10);
+        EditText portal = ui.field("https://portal.onlyoffice.com", oldPortal, 240);
         portal.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        folder.setInputType(InputType.TYPE_CLASS_NUMBER);
         formField(form, "Адрес портала", portal);
-        formField(form, "ID папки", folder);
-        EditText login = ui.field("Имя пользователя или почта", "", 200);
-        EditText token = ui.field(byToken ? "Токен доступа" : "Пароль", "", 8192);
-        EditText code = ui.field("Код подтверждения, если требуется", "", 12);
-        token.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        token.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
-        token.setSaveEnabled(false);
-        if (!byToken) {
-            login.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
-            code.setInputType(InputType.TYPE_CLASS_NUMBER);
-            formField(form, "Почта аккаунта", login);
+        EditText key = ui.field("Вставьте API-ключ", "", 8192);
+        key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        key.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        key.setSaveEnabled(false);
+        formField(form, "API-ключ", key);
+        ui.add(form, ui.text("Создайте ключ в DocSpace в разделе «Инструменты разработчика → API-ключи».",
+                13, ui.muted, false), 6);
+        EditText target = ui.field(restore ? "ID ZIP-файла" : DocSpacePath.DEFAULT,
+                restore ? prefs.getString("docFile", "") : path, restore ? 10 : DocSpacePath.MAX_LENGTH);
+        if (restore) target.setInputType(InputType.TYPE_CLASS_NUMBER);
+        else target.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        formField(form, restore ? "ID файла архива" : "Папка в DocSpace", target);
+        if (!restore) {
+            ui.add(form, ui.text("Введите путь от «Моих документов» или ID папки. Если папок нет, приложение создаст их.\n"
+                    + "Пример пути — Склад/Коробки.", 13, ui.muted, false), 6);
         }
-        formField(form, byToken ? "Токен доступа OAuth" : "Пароль", token);
-        if (!byToken) formField(form, "Код подтверждения", code);
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(form);
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Подключить DocSpace").setView(scroll)
-                .setPositiveButton("Подключить", null).setNegativeButton("Отмена", null)
-                .setNeutralButton(byToken ? "Вход по паролю" : "Вход по токену", (current, button) -> docSyncForm(!byToken))
-                .create();
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(action.title)
+                .setView(scrollable(form)).setPositiveButton(action.button, null)
+                .setNegativeButton("Отмена", null).create();
+        dialog.setOnDismissListener(ignored -> key.setText(""));
         dialog.show();
+        if (dialog.getWindow() != null) dialog.getWindow().setBackgroundDrawable(ui.shape(ui.paper, 20));
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
             String host = value(portal);
-            String folderId = value(folder);
-            String user = value(login);
-            String secret = token.getText().toString();
-            String verification = value(code);
-            try {
-                CloudStorage.Portal.portalAddress(host);
-                DocSpace.numericId(folderId);
-            } catch (IllegalArgumentException error) { notice("Укажите HTTPS-адрес портала и числовой ID папки."); return; }
-            if (secret.isEmpty() || (!byToken && user.isEmpty())) { notice("Укажите данные для входа."); return; }
-            token.setText("");
-            dialog.dismiss();
-            work("Подключаем DocSpace…", "Не удалось подключить DocSpace", () -> {
-                String authorization = byToken ? "Bearer " + secret.trim() : CloudStorage.Portal.signIn(host, user, secret, verification);
-                sync.connectPortal(host, folderId, authorization);
-                return sync.load();
-            }, this::reloaded);
+            DocSpace client;
+            try { CloudStorage.Portal.portalAddress(host); }
+            catch (IllegalArgumentException error) { fieldError(portal, error); return; }
+            try { client = new DocSpace(host, value(key)); }
+            catch (IllegalArgumentException error) { fieldError(key, error); return; }
+            String id;
+            try { id = restore ? DocSpacePath.numericId(value(target)) : DocSpacePath.parse(value(target)); }
+            catch (IllegalArgumentException error) { fieldError(target, error); return; }
+            Consumer<Exception> onFailure = error -> {
+                if (action == DocAction.SYNC) render();
+                new AlertDialog.Builder(this).setTitle("Не удалось выполнить запрос")
+                        .setMessage(DocSpace.feedback(error)).setPositiveButton("Понятно", null).show();
+            };
+            if (action == DocAction.SYNC) {
+                confirmConnection(() -> work("Подключаем DocSpace…", () -> {
+                    sync.connectPortal(client, id);
+                    return sync.load();
+                }, latest -> { dialog.dismiss(); reloaded(latest); }, onFailure));
+            } else if (restore) {
+                confirmRestore(() -> work("Восстанавливаем…", () -> client.restore(id, files), result -> {
+                    dialog.dismiss();
+                    android.content.SharedPreferences.Editor settings = prefs.edit()
+                            .putString("docPortal", host).putString("docFile", id);
+                    if (!oldPortal.equals(host)) settings.remove("docFolder");
+                    settings.apply();
+                    restored(result);
+                }, onFailure));
+            } else work("Загружаем в DocSpace…", () -> {
+                File archive = backupFile();
+                try { return client.upload(archive, id); }
+                finally { archive.delete(); }
+            }, fileId -> {
+                dialog.dismiss();
+                prefs.edit().putString("docPortal", host).putString("docFolder", id).putString("docFile", fileId).apply();
+                new AlertDialog.Builder(this).setTitle("Копия сохранена в DocSpace")
+                        .setMessage("ID файла " + fileId)
+                        .setPositiveButton("Готово", null)
+                        .setNeutralButton("Копировать ID", (result, which) -> getSystemService(ClipboardManager.class)
+                                .setPrimaryClip(ClipData.newPlainText("ID файла DocSpace", fileId))).show();
+            }, onFailure);
         });
+    }
+
+    private void fieldError(EditText field, IllegalArgumentException error) {
+        field.requestFocus();
+        field.setError(error.getMessage());
     }
 
     private void reloaded(Inventory latest) {
@@ -989,71 +1032,13 @@ public final class MainActivity extends Activity {
         ui.add(doc, ui.text("ONLYOFFICE DocSpace", 21, ui.ink, true), 0);
         ui.add(doc, ui.text("Загрузите копию на свой портал или восстановите её по ID файла.",
                 15, ui.muted, false), 5);
-        ui.add(doc, ui.button("Загрузить ZIP в DocSpace", true, () -> docForm(false)), 12);
-        if (!sync.hasJournal()) ui.add(doc, ui.button("Восстановить из DocSpace", false, () -> docForm(true)), 7);
+        ui.add(doc, ui.button("Загрузить ZIP в DocSpace", true, () -> docForm(DocAction.UPLOAD)), 12);
+        if (!sync.hasJournal()) ui.add(doc, ui.button("Восстановить из DocSpace", false, () -> docForm(DocAction.RESTORE)), 7);
         ui.add(body, doc, 11);
 
         if (!sync.hasJournal()) ui.add(body, ui.button("Восстановить из ZIP-файла", false, this::pickBackup), 13);
     }
 
-    private void docForm(boolean restore) {
-        android.content.SharedPreferences prefs = getPreferences(MODE_PRIVATE);
-        String oldPortal = prefs.getString("docPortal", "");
-        LinearLayout form = ui.column();
-        ui.pad(form, 20, 6);
-        EditText portal = ui.field("https://имя.onlyoffice.com", oldPortal, 240);
-        portal.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        EditText token = ui.field("Токен доступа OAuth", "", 8192);
-        token.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        token.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
-        token.setSaveEnabled(false);
-        String hint = restore ? "ID ZIP-файла" : "ID папки или пустое поле";
-        EditText target = ui.field(hint, restore ? prefs.getString("docFile", "") : prefs.getString("docFolder", ""), 10);
-        target.setInputType(InputType.TYPE_CLASS_NUMBER);
-        formField(form, "Адрес портала", portal);
-        formField(form, "Токен доступа", token);
-        formField(form, restore ? "Файл архива" : "Папка в DocSpace", target);
-        if (!restore) ui.add(form, ui.text("Пустое поле сохранит копию в «Моих документах».", 13, ui.muted, false), 6);
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(form);
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(restore ? "Копия из DocSpace" : "Копия в DocSpace")
-                .setView(scroll).setPositiveButton(restore ? "Далее" : "Загрузить", null)
-                .setNegativeButton("Отмена", null).create();
-        dialog.show();
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
-            String host = value(portal);
-            String id = value(target);
-            DocSpace client;
-            try {
-                client = new DocSpace(host, value(token));
-                if (restore || !id.isEmpty()) DocSpace.numericId(id);
-            } catch (IllegalArgumentException error) {
-                notice("Укажите HTTPS-адрес, токен и корректный ID.");
-                return;
-            }
-            token.setText("");
-            dialog.dismiss();
-            if (restore) confirmRestore(() -> work("Восстанавливаем…", "Не удалось восстановить из DocSpace",
-                    () -> client.restore(id, files), result -> {
-                        android.content.SharedPreferences.Editor settings = prefs.edit().putString("docPortal", host).putString("docFile", id);
-                        if (!oldPortal.equals(host)) settings.remove("docFolder");
-                        settings.apply();
-                        restored(result);
-                    }));
-            else work("Загружаем в DocSpace…", "Не удалось загрузить копию в DocSpace", () -> {
-                File archive = backupFile();
-                try { return client.upload(archive, id); }
-                finally { archive.delete(); }
-            }, fileId -> {
-                prefs.edit().putString("docPortal", host).putString("docFolder", id).putString("docFile", fileId).apply();
-                new AlertDialog.Builder(this).setTitle("Копия сохранена в DocSpace")
-                        .setMessage("ID файла: " + fileId)
-                        .setPositiveButton("Готово", null)
-                        .setNeutralButton("Копировать ID", (result, which) -> getSystemService(ClipboardManager.class)
-                                .setPrimaryClip(ClipData.newPlainText("ID файла DocSpace", fileId))).show();
-            });
-        });
-    }
 
     private void sendToDrive() {
         work("Создаём архив…", "Не удалось собрать архив", this::backupFile, archive -> {
@@ -1252,6 +1237,14 @@ public final class MainActivity extends Activity {
     }
 
     private <T> void work(String progress, String failed, Callable<T> operation, Consumer<T> success) {
+        work(progress, operation, success, error -> {
+            String feedback = error instanceof CloudStorage.HttpError
+                    ? " Проверьте доступ к хранилищу. " + error.getMessage() + "." : "";
+            notice(failed + "." + feedback);
+        });
+    }
+
+    private <T> void work(String progress, Callable<T> operation, Consumer<T> success, Consumer<Exception> failure) {
         if (busy) return;
         hideKeyboard();
         busy = true;
@@ -1270,13 +1263,7 @@ public final class MainActivity extends Activity {
                     if (isDestroyed() || isFinishing()) return;
                     waiting.dismiss();
                     busy = false;
-                    String message = error.getMessage();
-                    boolean docError = message != null && (message.startsWith("DocSpace ответил HTTP ")
-                            || message.equals("Проверьте токен и права доступа к DocSpace")
-                            || message.equals("Подтвердите вход в DocSpace или подключитесь токеном"));
-                    String feedback = error instanceof CloudStorage.HttpError
-                            ? " Проверьте доступ к хранилищу. " + message + "." : docError ? " " + message : "";
-                    notice(failed + "." + feedback);
+                    failure.accept(error);
                 });
             }
         });

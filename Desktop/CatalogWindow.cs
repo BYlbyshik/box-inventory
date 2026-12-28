@@ -226,7 +226,7 @@ internal sealed class CatalogWindow : Form
         stack.Controls.Add(note, 0, 1);
         var mesh = new SourceOption(Glyph.Network, "Локальная сеть (Mesh)", "Создание и редактирование на ПК и телефонах в одной сети");
         var drive = new SourceOption(Glyph.Cloud, "Google Диск", "Просмотр и печать на ПК через общий аккаунт Google");
-        var portal = new SourceOption(Glyph.Folder, "ONLYOFFICE DocSpace", "Просмотр и печать на ПК из общей папки портала");
+        var portal = new SourceOption(Glyph.Folder, "ONLYOFFICE DocSpace", "Просмотр и печать из папки портала по API-ключу");
         mesh.Click += (_, _) => ConnectMesh();
         drive.Click += async (_, _) => await ConnectDrive();
         portal.Click += async (_, _) => await ConnectPortal();
@@ -621,8 +621,17 @@ internal sealed class CatalogWindow : Form
     private async Task ConnectPortal()
     {
         if (_busy) return;
-        using var entry = new PortalDialog(_palette);
-        if (entry.ShowDialog(this) == DialogResult.OK) await ConnectAsync(entry.GetLogin);
+        Busy(true);
+        try
+        {
+            using var entry = new PortalDialog(_palette, _login);
+            if (entry.ShowDialog(this) != DialogResult.OK || entry.Login is not { } login) return;
+            login.Save();
+            SetConnection(login);
+        }
+        catch (Exception error) { SetStatus("Подключение. " + Explain(error)); return; }
+        finally { if (!IsDisposed) Busy(false); }
+        if (!IsDisposed) await RefreshAsync();
     }
 
     private void ChooseSort()
@@ -728,7 +737,7 @@ internal sealed class CatalogWindow : Form
         finally { if (!IsDisposed) Busy(false); }
     }
 
-    private static string Explain(Exception error) => error switch
+    internal static string Explain(Exception error) => error switch
     {
         HttpRequestException { StatusCode: System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden } =>
             "Проверьте права на облако и подключите аккаунт повторно.",

@@ -105,7 +105,11 @@ final class SyncController {
         return restored;
     }
 
-    synchronized String pendingFolder() { return settings.getString("folder", ""); }
+    private synchronized String pendingFolder() { return settings.getString("folder", ""); }
+    synchronized String folderPath() {
+        String oldId = pendingFolder();
+        return settings.getString("folderPath", oldId.isEmpty() ? DocSpacePath.DEFAULT : oldId);
+    }
     synchronized String portal() { return settings.getString("portal", ""); }
     boolean connected() { return !settings.getString("mode", "").isEmpty(); }
     boolean meshConnected() { return settings.getString("mode", "").equals("mesh"); }
@@ -131,14 +135,17 @@ final class SyncController {
         }
     }
 
-    void connectPortal(String portal, String folder, String authorization) throws Exception {
+    void connectPortal(DocSpace client, String path) throws Exception {
         synchronized (network) {
-            String host = CloudStorage.Portal.portalAddress(portal).toString();
-            CloudStorage.Portal provider = new CloudStorage.Portal(host, folder, authorization);
+            String host = client.portal.toString();
+            String folder = DocSpacePath.resolve(path, client);
+            CloudStorage.Portal provider = new CloudStorage.Portal(host, folder, client.authorization);
             Map<String, String> listing = provider.list();
+            String label = client.portal.getAuthority() + " · " + path
+                    + (path.equals(folder) ? "" : " · ID " + folder);
             saveConfig(withSecret(settings.edit().putString("mode", "docspace").putString("portal", host)
-                    .putString("folder", folder).putString("label", host + " · папка " + folder)
-                    .remove("activeMeshCatalog"), authorization), deviceJournal);
+                    .putString("folder", folder).putString("folderPath", path).putString("label", label)
+                    .remove("activeMeshCatalog"), client.authorization), deviceJournal);
             synchronize(provider, listing);
         }
     }
@@ -280,7 +287,9 @@ final class SyncController {
             } catch (Exception error) {
                 boolean login = error instanceof AccessRequired || error instanceof CloudStorage.HttpError
                         && ((CloudStorage.HttpError) error).status == 401;
-                status = login ? "Нужно снова подключить аккаунт"
+                boolean docSpace = settings.getString("mode", "").equals("docspace");
+                status = login ? (docSpace ? "Подключите DocSpace заново с действующим API-ключом" : "Нужно снова подключить аккаунт")
+                        : docSpace && error instanceof CloudStorage.HttpError ? DocSpace.feedback(error)
                         : error instanceof CloudStorage.HttpError && ((CloudStorage.HttpError) error).status == 403
                         ? "Хранилище отказало в доступе" : "Синхронизация прервана. Повторим автоматически";
                 notifyObserver();

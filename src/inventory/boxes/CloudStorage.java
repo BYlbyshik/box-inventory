@@ -132,41 +132,20 @@ interface CloudStorage {
 
         Portal(String address, String folder, String authorization) {
             base = portalAddress(address);
-            this.folder = DocSpace.numericId(folder);
+            this.folder = DocSpacePath.numericId(folder);
             this.authorization = authorization;
         }
 
         static URI portalAddress(String address) {
-            URI uri = URI.create(address);
+            URI uri;
+            try { uri = URI.create(address); }
+            catch (IllegalArgumentException invalid) { throw new IllegalArgumentException("Введите HTTPS-адрес портала."); }
             if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null || uri.getUserInfo() != null
                     || uri.getQuery() != null || uri.getFragment() != null
-                    || (!uri.getPath().isEmpty() && !uri.getPath().equals("/"))) {
-                throw new IllegalArgumentException("Введите HTTPS-адрес портала");
+                    || (!uri.getRawPath().isEmpty() && !uri.getRawPath().equals("/"))) {
+                throw new IllegalArgumentException("Введите HTTPS-адрес портала без пути и параметров.");
             }
             return uri.resolve("/");
-        }
-
-        static String signIn(String address, String login, String password, String code) throws Exception {
-            URI portal = portalAddress(address);
-            String endpoint = "api/2.0/authentication";
-            JSONObject credentials = new JSONObject().put("userName", login).put("password", password);
-            if (!code.isEmpty()) {
-                endpoint += "/" + Uri.encode(code);
-                credentials.put("code", code);
-            }
-            HttpURLConnection request = connect(portal.resolve(endpoint), null);
-            try {
-                request.setRequestMethod("POST");
-                request.setDoOutput(true);
-                request.setRequestProperty("Content-Type", "application/json");
-                byte[] body = credentials.toString().getBytes(StandardCharsets.UTF_8);
-                request.setFixedLengthStreamingMode(body.length);
-                try (OutputStream output = request.getOutputStream()) { output.write(body); }
-                JSONObject result = json(request, 512 * 1024).getJSONObject("response");
-                String token = result.optString("token", "");
-                if (token.isEmpty()) throw new IOException("Подтвердите вход в DocSpace или подключитесь токеном");
-                return token;
-            } finally { request.disconnect(); }
         }
 
         @Override public Map<String, String> list() throws Exception {
@@ -175,11 +154,14 @@ interface CloudStorage {
             while (true) {
                 URI page = base.resolve("api/2.0/files/" + folder + "?count=100&withSubFolders=false&startIndex=" + offset);
                 JSONObject listing = getJson(page, authorization).getJSONObject("response");
+                if (!folder.equals(DocSpacePath.numericId(listing.getJSONObject("current").getString("id")))) {
+                    throw new DocSpacePath.Problem("DocSpace вернул другую папку. Проверьте её ID.");
+                }
                 JSONArray files = listing.getJSONArray("files");
                 for (int i = 0; i < files.length(); i++) {
                     JSONObject file = files.getJSONObject(i);
                     String id = SyncJournal.idFromName(file.getString("title"));
-                    if (id != null) result.putIfAbsent(id, file.getString("id"));
+                    if (id != null) result.putIfAbsent(id, DocSpacePath.numericId(file.getString("id")));
                 }
                 int count = files.length() + listing.getJSONArray("folders").length();
                 if (count == 0 || offset + count >= listing.getInt("total")) return result;
@@ -188,7 +170,7 @@ interface CloudStorage {
         }
 
         @Override public byte[] download(String cloudId) throws Exception {
-            URI addr = base.resolve("api/2.0/files/file/" + DocSpace.numericId(cloudId) + "/presigneduri");
+            URI addr = base.resolve("api/2.0/files/file/" + DocSpacePath.numericId(cloudId) + "/presigneduri");
             URI signed = base.resolve(getJson(addr, authorization).getString("response"));
             for (int redirects = 0; redirects < 5; redirects++) {
                 HttpURLConnection request = connect(signed, null);

@@ -3,12 +3,12 @@ using System.Drawing.Imaging;
 
 namespace BoxInventory.Windows;
 
-internal abstract class MeshDialog : ThemedDialog
+internal abstract class EntryDialog : ThemedDialog
 {
     protected readonly FlowLayoutPanel Fields;
     protected readonly DeskButton SaveButton;
 
-    protected MeshDialog(string title, string button, int height, Palette palette)
+    protected EntryDialog(string title, string button, int height, Palette palette)
         : base(title, new Size(480, height), palette)
     {
         var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Padding = new Padding(17) };
@@ -80,7 +80,7 @@ internal abstract class MeshDialog : ThemedDialog
     }
 }
 
-internal sealed class MeshPhraseDialog : MeshDialog
+internal sealed class MeshPhraseDialog : EntryDialog
 {
     private readonly TextBox _phrase = new() { UseSystemPasswordChar = true, MaxLength = 256 };
     internal string Phrase { get; private set; } = "";
@@ -102,7 +102,7 @@ internal sealed class MeshPhraseDialog : MeshDialog
     }
 }
 
-internal sealed class MeshBoxDialog : MeshDialog
+internal sealed class MeshBoxDialog : EntryDialog
 {
     private readonly TextBox _name = new() { MaxLength = 100 };
     private readonly TextBox _place = new() { MaxLength = 120 };
@@ -127,7 +127,7 @@ internal sealed class MeshBoxDialog : MeshDialog
     }
 }
 
-internal sealed class MeshItemDialog : MeshDialog
+internal sealed class MeshItemDialog : EntryDialog
 {
     private readonly TextBox _name = new() { MaxLength = 100 };
     private readonly NumericUpDown _quantity = new() { Maximum = 999999, ThousandsSeparator = true };

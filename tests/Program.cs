@@ -3,6 +3,8 @@ using System.Runtime.InteropServices;
 using BoxInventory.Windows;
 using ZXing;
 
+await DocSpaceChecks.Run();
+
 var root = Directory.CreateTempSubdirectory("inventory-checks-");
 try
 {

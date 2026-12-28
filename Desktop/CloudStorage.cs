@@ -8,9 +8,12 @@ using System.Text.Json;
 namespace BoxInventory.Windows;
 
 internal sealed record CloudLogin(string Mode, string Account, string Cache, string? Portal = null,
-    string? Folder = null, string? Token = null, string? ClientId = null, string? ClientSecret = null)
+    string? Folder = null, string? Token = null, string? ClientId = null, string? ClientSecret = null,
+    string? FolderPath = null)
 {
     private static readonly string FilePath = Path.Combine(Catalog.AppData, "connection.dat");
+
+    public override string ToString() => $"{Mode} · {Account}";
 
     internal static CloudLogin? Load()
     {
@@ -226,34 +229,163 @@ internal sealed class DriveCloud(string clientId, string clientSecret, string re
     }
 }
 
-internal sealed class PortalCloud(string portal, string folder, string authorization) : CloudStorage
+internal sealed class PortalCloud(string portal, string folder, string authorization, HttpClient? transport = null) : CloudStorage
 {
-    private readonly Uri _portal = ParsePortal(portal);
+    internal const string DefaultFolder = "Коробки";
+    private readonly FilesApi _files = new(ParsePortal(portal), authorization, transport ?? Http);
+    private readonly string _folder = Id(folder);
 
-    internal static Uri ParsePortal(string address)
+    private static Uri ParsePortal(string address)
     {
-        if (!Uri.TryCreate(address, UriKind.Absolute, out var portal) || portal.Scheme != "https"
+        const string prefix = "https://";
+        address = address.Trim();
+        if (!address.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            || !Uri.TryCreate(address, UriKind.Absolute, out var portal) || !portal.IsWellFormedOriginalString()
+            || address.Contains('\\') || address.TrimEnd('/').AsSpan(prefix.Length).Contains('/')
             || portal.AbsolutePath != "/" || portal.Query.Length != 0 || portal.Fragment.Length != 0 || portal.UserInfo.Length != 0)
-            throw new ArgumentException("Введите HTTPS-адрес портала.");
+            throw new ArgumentException("Введите HTTPS-адрес портала без пути и параметров.");
         return portal;
     }
 
-    internal static string Id(string value)
+    private static string Id(string value)
     {
-        if (!int.TryParse(value, out int id) || id < 1 || id.ToString() != value) throw new ArgumentException("Укажите числовой ID папки или файла.");
+        if (!int.TryParse(value, out int id) || id < 1 || id.ToString() != value)
+            throw new InvalidDataException("Проверьте числовой ID папки или файла DocSpace.");
         return value;
     }
 
-    internal static async Task<string> SignIn(string portal, string login, string password, string code, CancellationToken stop)
+    private static string Authorization(string key)
     {
-        string path = "api/2.0/authentication" + (code.Length == 0 ? "" : "/" + Encode(code));
-        using var request = Request(HttpMethod.Post, new Uri(ParsePortal(portal), path));
-        request.Content = new StringContent(JsonSerializer.Serialize(new { userName = login, password, code }), Encoding.UTF8, "application/json");
-        using var response = await Json(request, stop);
-        JsonElement result = response.RootElement.GetProperty("response");
-        if (!result.TryGetProperty("token", out var token) || string.IsNullOrEmpty(token.GetString()))
-            throw new InvalidOperationException("Подтвердите вход в DocSpace или используйте токен доступа.");
-        return token.GetString()!;
+        key = key.Trim();
+        if (key.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)) key = key[7..].Trim();
+        if (key.Length == 0 || key.Equals("Bearer", StringComparison.OrdinalIgnoreCase)
+            || key.Any(ch => ch < '!' || ch > '~'))
+            throw new ArgumentException("Вставьте API-ключ DocSpace целиком, без пробелов.");
+        return "Bearer " + key;
+    }
+
+    private static string[] FolderParts(string path)
+    {
+        path = path.Trim();
+        if (path.Length > 512)
+            throw new ArgumentException("Путь к папке должен быть одной строкой до 512 символов.");
+        if (string.IsNullOrWhiteSpace(path)) path = DefaultFolder;
+        var parts = path.Replace('\\', '/').Split('/', StringSplitOptions.TrimEntries);
+        if (parts.Length > 16) throw new ArgumentException("Допустимо не более 16 уровней в пути.");
+        for (int i = 0; i < parts.Length; ++i)
+        {
+            string part = parts[i] = parts[i].Normalize();
+            if (part is "" or "." or ".." || part.Length > 165 || part.Any(char.IsControl) || part.Any(":*?\"<>|".Contains))
+                throw new ArgumentException("Проверьте названия папок. Разделяйте их через / и используйте до 165 символов в названии.");
+        }
+        return parts;
+    }
+
+    internal static async Task<CloudLogin> Connect(string address, string apiKey, string path, CancellationToken stop,
+        HttpClient? transport = null)
+    {
+        var host = ParsePortal(address);
+        var auth = Authorization(apiKey);
+        var parts = FolderParts(path);
+        var api = new FilesApi(host, auth, transport ?? Http);
+        bool byId = parts[0].All(char.IsAsciiDigit);
+        string folder = byId ? Id(parts[0]) : await api.MyDocuments(stop);
+        for (int i = byId ? 1 : 0; i < parts.Length; ++i)
+            folder = await api.OpenChild(folder, parts[i], stop);
+
+        // Validate read access before replacing a working connection, including direct IDs.
+        using var check = await api.Send($"{folder}?count=1&withSubFolders=false", stop);
+        var content = check.RootElement.GetProperty("response");
+        if (Id(content.GetProperty("current").GetProperty("id").ToString()) != folder)
+            throw new InvalidDataException("DocSpace вернул другую папку. Проверьте её ID.");
+        var selected = string.Join("/", parts);
+        var label = byId && parts.Length == 1 ? $"ID {folder}" : $"{selected} · ID {folder}";
+        return new CloudLogin("docspace", $"{host.Authority} · {label}",
+            Catalog.CacheFor("docspace:" + host.AbsoluteUri + ":" + folder), host.AbsoluteUri, folder, auth, FolderPath: selected);
+    }
+
+    private sealed class FilesApi(Uri portal, string authorization, HttpClient client)
+    {
+        internal async Task<JsonDocument> Send(string path, CancellationToken stop, string? newTitle = null)
+        {
+            var url = new Uri(portal, "api/2.0/files/" + path);
+            using var request = Request(newTitle == null ? HttpMethod.Get : HttpMethod.Post, url, authorization);
+            if (newTitle != null)
+                request.Content = new StringContent(JsonSerializer.Serialize(new { title = newTitle }), Encoding.UTF8, "application/json");
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, stop);
+            switch (response.StatusCode)
+            {
+                case HttpStatusCode.Unauthorized:
+                    throw new InvalidDataException("DocSpace не принял API-ключ. Проверьте ключ и срок действия.");
+                case HttpStatusCode.Forbidden:
+                    throw new InvalidDataException(newTitle == null
+                        ? "Нет доступа к папке. Проверьте права ключа на чтение файлов и папок DocSpace."
+                        : "Нет прав для создания папки. Создайте её на телефоне или разрешите ключу запись.");
+                case HttpStatusCode.NotFound:
+                    throw new InvalidDataException("Папка DocSpace не найдена. Проверьте адрес портала и ID папки.");
+            }
+            return JsonDocument.Parse(await Read(response, 5 * 1024 * 1024, stop));
+        }
+
+        internal async Task<string> MyDocuments(CancellationToken stop)
+        {
+            using var root = await Send("@my?count=1", stop);
+            return Id(root.RootElement.GetProperty("response").GetProperty("current").GetProperty("id").ToString());
+        }
+
+        private async Task<string?> Find(string parent, string title, CancellationToken stop)
+        {
+            using var children = await Send($"{parent}/subfolders", stop);
+            string? found = null;
+            foreach (var child in children.RootElement.GetProperty("response").EnumerateArray())
+            {
+                var name = child.GetProperty("title").GetString();
+                if (!title.Equals(name?.Normalize(), StringComparison.OrdinalIgnoreCase)) continue;
+                if (found != null)
+                    throw new InvalidDataException("Найдено несколько папок с таким названием. Введите числовой ID нужной папки.");
+                found = Id(child.GetProperty("id").ToString());
+            }
+            return found;
+        }
+
+        internal async Task<string> OpenChild(string parent, string title, CancellationToken stop)
+        {
+            if (await Find(parent, title, stop) is { } existing) return existing;
+            string created;
+            try
+            {
+                using var result = await Send("folder/" + parent, stop, title);
+                created = Id(result.RootElement.GetProperty("response").GetProperty("id").ToString());
+            }
+            catch (HttpRequestException e) when (e.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.Conflict)
+            {
+                if (await Find(parent, title, stop) is { } concurrent) return concurrent;
+                throw;
+            }
+            // DocSpace permits identical names. Never silently choose between two concurrent creations.
+            if (await Find(parent, title, stop) != created)
+                throw new InvalidDataException("Не удалось подтвердить новую папку. Проверьте её в DocSpace и укажите ID.");
+            return created;
+        }
+
+        internal async Task<byte[]> Download(string id, CancellationToken stop)
+        {
+            using var response = await Send($"file/{Id(id)}/presigneduri", stop);
+            Uri signed = new(portal, response.RootElement.GetProperty("response").GetString()!);
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                using var download = Request(HttpMethod.Get, signed);
+                using var data = await client.SendAsync(download, HttpCompletionOption.ResponseHeadersRead, stop);
+                int status = (int)data.StatusCode;
+                if (status is 301 or 302 or 303 or 307 or 308 && data.Headers.Location is { } location)
+                {
+                    signed = new Uri(signed, location);
+                    continue;
+                }
+                return await Read(data, Catalog.RecordLimit, stop);
+            }
+            throw new IOException("Не удалось получить файл DocSpace.");
+        }
     }
 
     internal override async Task<Dictionary<string, string>> List(CancellationToken stop)
@@ -262,16 +394,13 @@ internal sealed class PortalCloud(string portal, string folder, string authoriza
         int offset = 0;
         while (true)
         {
-            Uri page = new(_portal, $"api/2.0/files/{Id(folder)}?count=100&withSubFolders=false&startIndex={offset}");
-            using var request = Request(HttpMethod.Get, page, authorization);
-            using var response = await Json(request, stop);
+            using var response = await _files.Send($"{_folder}?count=100&withSubFolders=false&startIndex={offset}", stop);
             var contents = response.RootElement.GetProperty("response");
             JsonElement files = contents.GetProperty("files");
             foreach (JsonElement file in files.EnumerateArray())
             {
                 string name = file.GetProperty("title").GetString()!;
-                JsonElement fileId = file.GetProperty("id");
-                if (Catalog.IsRecord(name)) result.TryAdd(name, fileId.ToString());
+                if (Catalog.IsRecord(name)) result.TryAdd(name, Id(file.GetProperty("id").ToString()));
             }
             int count = files.GetArrayLength() + contents.GetProperty("folders").GetArrayLength();
             if (count == 0 || offset + count >= contents.GetProperty("total").GetInt32()) return result;
@@ -279,23 +408,5 @@ internal sealed class PortalCloud(string portal, string folder, string authoriza
         }
     }
 
-    internal override async Task<byte[]> Download(string id, CancellationToken stop)
-    {
-        using var lookup = Request(HttpMethod.Get, new Uri(_portal, $"api/2.0/files/file/{Id(id)}/presigneduri"), authorization);
-        using var response = await Json(lookup, stop);
-        Uri signed = new(_portal, response.RootElement.GetProperty("response").GetString()!);
-        for (int attempt = 0; attempt < 5; attempt++)
-        {
-            using var download = Request(HttpMethod.Get, signed);
-            using var data = await Http.SendAsync(download, HttpCompletionOption.ResponseHeadersRead, stop);
-            int status = (int)data.StatusCode;
-            if (status is 301 or 302 or 303 or 307 or 308 && data.Headers.Location is { } location)
-            {
-                signed = new Uri(signed, location);
-                continue;
-            }
-            return await Read(data, Catalog.RecordLimit, stop);
-        }
-        throw new IOException("Не удалось получить файл DocSpace.");
-    }
+    internal override Task<byte[]> Download(string id, CancellationToken stop) => _files.Download(id, stop);
 }

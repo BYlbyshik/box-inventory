@@ -201,90 +201,62 @@ internal sealed class LabelDialog : ThemedDialog
     }
 }
 
-internal sealed class PortalDialog : ThemedDialog
+internal sealed class PortalDialog : EntryDialog
 {
-    private readonly TextBox _portal = new() { PlaceholderText = "https://имя.onlyoffice.com" };
-    private readonly TextBox _folder = new() { PlaceholderText = "ID той же папки, что на телефоне" };
-    private readonly TextBox _login = new() { PlaceholderText = "Почта аккаунта" };
-    private readonly TextBox _secret = new() { UseSystemPasswordChar = true };
-    private readonly TextBox _code = new() { PlaceholderText = "Если требуется" };
-    private readonly CheckBox _byToken = new() { Text = "Использовать токен доступа OAuth", AutoSize = true };
-    private readonly Label _secretTitle = new() { Text = "Пароль", AutoSize = true };
+    private readonly TextBox _portal = new() { PlaceholderText = "https://example.onlyoffice.com" };
+    private readonly TextBox _key = new() { UseSystemPasswordChar = true };
+    private readonly TextBox _folder = new() { Text = PortalCloud.DefaultFolder, PlaceholderText = PortalCloud.DefaultFolder };
+    private CancellationTokenSource? _pending;
+    internal CloudLogin? Login { get; private set; }
 
-    internal PortalDialog(Palette palette) : base("Подключить DocSpace", new Size(515, 372), palette)
+    internal PortalDialog(Palette palette, CloudLogin? current = null)
+        : base("ONLYOFFICE DocSpace", "Подключить", 405, palette)
     {
-        var stack = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Padding = new Padding(16) };
-        stack.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
-        stack.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        Controls.Add(stack);
-        stack.Controls.Add(CatalogWindow.Caption("Подключение к DocSpace", AppFonts.Brand), 0, 0);
-        var fields = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 7, Padding = new Padding(13, 8, 13, 3) };
-        fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 149));
-        fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int i = 0; i < 6; i++) fields.RowStyles.Add(new RowStyle(SizeType.Absolute, 39));
-        fields.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        var card = new SurfacePanel();
-        card.Controls.Add(fields);
-        stack.Controls.Add(card, 0, 1);
-        Add(fields, new Label { Text = "Адрес портала" }, _portal, 0);
-        Add(fields, new Label { Text = "Папка" }, _folder, 1);
-        fields.Controls.Add(_byToken, 1, 2);
-        Add(fields, new Label { Text = "Имя пользователя" }, _login, 3);
-        Add(fields, _secretTitle, _secret, 4);
-        Add(fields, new Label { Text = "Код подтверждения" }, _code, 5);
-        var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft };
-        var connect = new DeskButton("Подключить", Glyph.Cloud, primary: true);
-        var cancel = new DeskButton("Отмена");
-        cancel.DialogResult = DialogResult.Cancel;
-        connect.Click += (_, _) =>
+        if (current is { Mode: "docspace" })
         {
-            try
-            {
-                PortalCloud.ParsePortal(_portal.Text.Trim());
-                PortalCloud.Id(_folder.Text.Trim());
-                if (_secret.Text.Length == 0 || (!_byToken.Checked && _login.Text.Trim().Length == 0))
-                    throw new ArgumentException("Введите данные для входа.");
-                DialogResult = DialogResult.OK;
-            }
-            catch (ArgumentException error)
-            {
-                MessageBox.Show(this, error.Message, "Подключение", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            }
-        };
-        buttons.Controls.Add(connect);
-        buttons.Controls.Add(cancel);
-        fields.Controls.Add(buttons, 0, 6);
-        fields.SetColumnSpan(buttons, 2);
-        AcceptButton = connect;
-        CancelButton = cancel;
-        _byToken.CheckedChanged += (_, _) =>
-        {
-            _login.Enabled = _code.Enabled = !_byToken.Checked;
-            _secretTitle.Text = _byToken.Checked ? "Токен" : "Пароль";
-            _secret.Clear();
-        };
+            _portal.Text = current.Portal;
+            _folder.Text = current.FolderPath ?? current.Folder ?? PortalCloud.DefaultFolder;
+        }
+        Field("Адрес портала", _portal);
+        Field("API-ключ", _key);
+        Note("Создайте ключ в инструментах разработчика DocSpace. Для просмотра готовой базы достаточно доступа на чтение.");
+        Field("Папка базы", _folder);
+        Note("Путь от «Мои документы», например Склад/Коробки, или ID общей папки. Для создания папок нужны права на запись.");
+        SaveButton.Icon = Glyph.Cloud;
+        SaveButton.Click += async (_, _) => await Connect();
+        FormClosing += (_, _) => _pending?.Cancel();
         ApplyPalette(palette);
+        ActiveControl = _portal.TextLength > 0 ? _key : _portal;
     }
 
-    internal async Task<CloudLogin> GetLogin(CancellationToken stop)
+    private async Task Connect()
     {
-        string host = PortalCloud.ParsePortal(_portal.Text.Trim()).AbsoluteUri;
-        string folder = PortalCloud.Id(_folder.Text.Trim());
-        string secret = _secret.Text;
-        _secret.Clear();
-        string token = _byToken.Checked
-            ? "Bearer " + secret.Trim()
-            : await PortalCloud.SignIn(host, _login.Text.Trim(), secret, _code.Text.Trim(), stop);
-        return new CloudLogin("docspace", $"{host} · папка {folder}",
-            Catalog.CacheFor("docspace:" + host + ":" + folder), host, folder, token);
-    }
-
-    private static void Add(TableLayoutPanel layout, Label label, Control field, int row)
-    {
-        label.AutoSize = true;
-        label.Anchor = AnchorStyles.Left;
-        field.Dock = DockStyle.Fill;
-        layout.Controls.Add(label, 0, row);
-        layout.Controls.Add(field, 1, row);
+        if (_pending != null) return;
+        using var request = new CancellationTokenSource();
+        _pending = request;
+        Fields.Enabled = SaveButton.Enabled = false;
+        SaveButton.Text = "Проверка…";
+        try
+        {
+            var login = await PortalCloud.Connect(_portal.Text, _key.Text, _folder.Text, request.Token);
+            if (request.IsCancellationRequested || IsDisposed) return;
+            _key.Clear();
+            Login = login;
+            DialogResult = DialogResult.OK;
+        }
+        catch (Exception error)
+        {
+            if (!request.IsCancellationRequested && !IsDisposed)
+                Invalid(CatalogWindow.Explain(error));
+        }
+        finally
+        {
+            _pending = null;
+            if (!IsDisposed && !request.IsCancellationRequested)
+            {
+                Fields.Enabled = SaveButton.Enabled = true;
+                SaveButton.Text = "Подключить";
+            }
+        }
     }
 }

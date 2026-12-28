@@ -818,7 +818,11 @@ internal sealed class CatalogWindow : Form
 
     private void ShowPortalIssue(PortalIssue issue)
     {
-        if (_portalIssue?.Stage == issue.Stage && _portalIssue.Message == issue.Message) return;
+        if (_portalIssue?.Stage == issue.Stage && _portalIssue.Message == issue.Message)
+        {
+            _portalIssue = issue; // Keep the latest confirmed step without redrawing the same error.
+            return;
+        }
         _online = false;
         _dot.ForeColor = _palette.Muted;
         _status.Text = $"DocSpace   ·   {issue.Title}" + (issue.Status is { } code ? $"   ·   HTTP {(int)code}" : "");

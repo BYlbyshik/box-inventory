@@ -1,4 +1,3 @@
-using System.Net;
 using System.Text.Json;
 
 namespace BoxInventory.Windows;
@@ -8,6 +7,7 @@ internal sealed class AppUpdates
 {
     private const string Repository = "BYlbyshik/box-inventory";
     private const string Asset = "BoxInventory-Windows.exe";
+    internal const string ReleasesUrl = "https://github.com/" + Repository + "/releases";
     private static readonly HttpClient GitHub = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
     {
         Timeout = TimeSpan.FromSeconds(15), MaxResponseContentBufferSize = 1024 * 1024
@@ -40,7 +40,7 @@ internal sealed class AppUpdates
         && version.Build >= 0 && version.Revision < 0 && tag == $"v{version}" ? version : null;
 
     internal static string DownloadUrl(Version version) =>
-        $"https://github.com/{Repository}/releases/download/v{version}/{Asset}";
+        $"{ReleasesUrl}/download/v{version}/{Asset}";
 
     internal static Version? ReadRelease(JsonElement release, Version current)
     {
@@ -77,6 +77,57 @@ internal sealed class AppUpdates
         finally { File.Delete(temporary); }
     }
 
+    // Only classify a small set of GitHub signals. Never display server strings or response headers.
+    private static bool RateMessage(byte[] body)
+    {
+        if (body.Length > 16384) return false;
+        try
+        {
+            using var json = JsonDocument.Parse(body);
+            if (json.RootElement.ValueKind != JsonValueKind.Object
+                || !json.RootElement.TryGetProperty("message", out var message)
+                || message.ValueKind != JsonValueKind.String) return false;
+            string text = message.GetString()!;
+            return text.StartsWith("API rate limit exceeded", StringComparison.OrdinalIgnoreCase)
+                || text.StartsWith("You have exceeded a secondary rate limit", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (JsonException) { return false; }
+    }
+
+    private static string? ResponseIssue(HttpResponseMessage response, byte[] body)
+    {
+        int code = (int)response.StatusCode;
+        bool html = string.Equals(response.Content.Headers.ContentType?.MediaType, "text/html", StringComparison.OrdinalIgnoreCase)
+            || System.Text.Encoding.UTF8.GetString(body, 0, Math.Min(128, body.Length))
+                .TrimStart('\uFEFF', ' ', '\t', '\r', '\n').StartsWith('<');
+        if (code == 200 && !html) return null;
+        string? Header(string key) => response.Headers.TryGetValues(key, out var values) ? values.FirstOrDefault()?.Trim() : null;
+        bool exhausted = Header("X-RateLimit-Remaining") == "0";
+        bool limited = code == 429 || code == 403 && (exhausted || !html && RateMessage(body));
+        var now = DateTimeOffset.UtcNow;
+        var retry = response.Headers.RetryAfter;
+        var until = retry?.Delta is { } wait ? now.Add(wait) : retry?.Date;
+        if (until > now.AddDays(7)) until = null;
+        if (limited && exhausted && long.TryParse(Header("X-RateLimit-Reset"), out long reset)
+            && reset > now.ToUnixTimeSeconds() && reset <= now.AddDays(7).ToUnixTimeSeconds())
+        {
+            var next = DateTimeOffset.FromUnixTimeSeconds(reset);
+            if (until == null || next > until) until = next;
+        }
+        string? retryHint = until > now && until <= now.AddDays(7)
+            ? $"Повторите после {until.Value.LocalDateTime:dd.MM в HH:mm:ss}." : null;
+        string reason = limited ? "Лимит запросов. " + (retryHint ?? "Повторите через минуту или позже.")
+            : html ? "Получена веб-страница. Проверьте вход в сеть и прокси."
+            : code == 403 ? "Доступ запрещён. " + (retryHint ?? "Сравните сеть и настройки VPN на устройствах.")
+            : code is >= 300 and < 400 ? "Перенаправление. Проверьте вход в сеть и прокси."
+            : code == 404 ? "Выпуск не найден. Откройте список версий."
+            : retryHint ?? "Не удалось получить версию. Повторите позже.";
+        return $"HTTP {code} · {reason}";
+    }
+
+    internal string? Report => Error == null ? null :
+        $"Коробки · Windows {Installed}\nПроверка обновлений GitHub · {_prefs.Attempt?.LocalDateTime:dd.MM.yyyy HH:mm:ss}\n{Error}";
+
     // The form and the settings dialog share one in-flight request on the UI context.
     internal async Task CheckAsync(bool manual, CancellationToken stop)
     {
@@ -92,17 +143,15 @@ internal sealed class AppUpdates
             request.Headers.UserAgent.ParseAdd("BoxInventory-Windows");
             request.Headers.Accept.ParseAdd("application/vnd.github+json");
             using var response = await _client.SendAsync(request, stop);
-            response.EnsureSuccessStatusCode();
-            using var json = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(stop));
+            byte[] body = await response.Content.ReadAsByteArrayAsync(stop);
+            Error = ResponseIssue(response, body);
+            if (Error != null) return;
+            using var json = JsonDocument.Parse(body);
             Available = ReadRelease(json.RootElement, Installed);
             _prefs = _prefs with { Checked = now, PendingTag = Available == null ? null : $"v{Available}" };
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
         catch (OperationCanceledException) { Error = "GitHub не ответил вовремя. Повторите проверку позже."; }
-        catch (HttpRequestException e) when (e.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests)
-        {
-            Error = "GitHub ограничил запросы. Повторите проверку позже.";
-        }
         catch (HttpRequestException e) when (e.StatusCode != null)
         {
             Error = $"GitHub ответил HTTP {(int)e.StatusCode}. Повторите проверку позже.";

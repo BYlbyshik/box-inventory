@@ -49,6 +49,8 @@ internal sealed class AppearanceDialog : ThemedDialog
     private readonly Label _updateNote = CatalogWindow.Caption("", AppFonts.Small, Tone.Muted);
     private readonly DeskButton _check = new("Проверить", Glyph.Refresh, compact: true);
     private readonly DeskButton _download = new("Скачать EXE", compact: true, primary: true);
+    private readonly DeskButton _copyIssue = new("Отчёт", Glyph.Copy, compact: true)
+        { AccessibleName = "Скопировать отчёт о проверке обновлений", Visible = false };
     private readonly AppUpdates _updates;
     internal bool AutomaticUpdates => _automatic.Checked;
 
@@ -127,33 +129,49 @@ internal sealed class AppearanceDialog : ThemedDialog
     private Control UpdateCard(CancellationToken stop)
     {
         var card = new SurfacePanel { Padding = new Padding(13, 9, 13, 11), Margin = new Padding(0, 10, 0, 0) };
-        var grid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 3 };
+        var grid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, RowCount = 3 };
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        for (int i = 0; i < 3; i++) grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
         grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-        grid.Controls.Add(CatalogWindow.Caption("Обновления с GitHub", AppFonts.Strong), 0, 0);
+        var title = CatalogWindow.Caption("Обновления с GitHub", AppFonts.Strong);
+        grid.Controls.Add(title, 0, 0);
+        grid.SetColumnSpan(title, 2);
         var installed = CatalogWindow.Caption($"Установлена {AppUpdates.Installed}", AppFonts.Small, Tone.Accent);
         installed.TextAlign = ContentAlignment.MiddleRight;
         installed.AutoSize = true;
-        grid.Controls.Add(installed, 1, 0);
+        grid.Controls.Add(installed, 2, 0);
         grid.SetColumnSpan(installed, 2);
         grid.Controls.Add(_updateNote, 0, 1);
-        grid.SetColumnSpan(_updateNote, 3);
+        grid.SetColumnSpan(_updateNote, 4);
         _automatic.Checked = _updates.Automatic;
         _automatic.AccessibleDescription = "Проверять обновления при запуске не чаще одного раза в сутки.";
         grid.Controls.Add(_automatic, 0, 2);
-        grid.Controls.Add(_check, 1, 2);
-        grid.Controls.Add(_download, 2, 2);
+        grid.Controls.Add(_copyIssue, 1, 2);
+        grid.Controls.Add(_check, 2, 2);
+        grid.Controls.Add(_download, 3, 2);
+        _copyIssue.Click += (_, _) =>
+        {
+            if (_updates.Report is not { } report) return;
+            try
+            {
+                Clipboard.SetText(report);
+                _copyIssue.Text = "Готово";
+            }
+            catch (System.Runtime.InteropServices.ExternalException)
+            {
+                MessageBox.Show(this, "Буфер обмена занят. Повторите копирование.", "Обновления с GitHub");
+            }
+        };
         _check.Click += async (_, _) => await _updates.CheckAsync(manual: true, stop);
         _download.Click += (_, _) =>
         {
-            if (_updates.Available is not { } version || _updates.Busy) return;
+            if (_updates.Busy || (_updates.Error == null && _updates.Available == null)) return;
+            string url = _updates.Error == null ? AppUpdates.DownloadUrl(_updates.Available!) : AppUpdates.ReleasesUrl;
             try
             {
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(AppUpdates.DownloadUrl(version))
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url)
                     { UseShellExecute = true })?.Dispose();
             }
             catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException)
@@ -167,12 +185,16 @@ internal sealed class AppearanceDialog : ThemedDialog
 
     private void UpdateState()
     {
+        bool problem = _updates.Error != null;
         _check.Enabled = _download.Enabled = !_updates.Busy;
-        _download.Visible = _updates.Available != null;
+        _copyIssue.Text = "Отчёт";
+        _copyIssue.Visible = problem;
+        _automatic.Text = problem ? "Раз в сутки" : "Проверять раз в сутки";
+        _download.Visible = problem || _updates.Available != null;
+        _download.Text = problem ? "Версии ↗" : "Скачать EXE";
         _updateNote.Text = (_updates.Busy, _updates.Available, _updates.Error, _updates.LastCheck) switch
         {
             (true, _, _, _) => "Проверяем последнюю версию на GitHub…",
-            (_, { } cached, { } error, _) => $"Ранее найдена версия {cached}. {error}",
             (_, _, { } error, _) => error,
             (_, { } version, _, _) => $"Доступна версия {version}. Скачайте EXE, закройте приложение и замените старый файл новым.",
             (_, _, _, { } last) => $"Новых версий нет. Проверено {last.LocalDateTime:dd.MM.yyyy в HH:mm}.",
@@ -280,17 +302,19 @@ internal sealed class PortalDialog : ThemedDialog
     private readonly Dictionary<TextBox, Label> _captions = new();
     private readonly PortalFeedback _feedback;
     private readonly Action<CloudLogin> _save;
+    private readonly string? _savedMark;
     private readonly Palette _palette;
     private CancellationTokenSource? _pending;
 
     internal PortalDialog(Palette palette, CloudLogin? current, Action<CloudLogin> save)
-        : base("ONLYOFFICE DocSpace", new Size(554, 566), palette)
+        : base("ONLYOFFICE DocSpace", new Size(574, 614), palette)
     {
         _palette = palette;
         _save = save;
         if (current is { Mode: "docspace" })
         {
             _portal.Text = current.Portal;
+            _savedMark = PortalCloud.KeyMark(current.Token);
             _folder.Text = current.FolderPath ?? current.Folder ?? PortalCloud.DefaultFolder;
         }
         var root = new TableLayoutPanel
@@ -300,7 +324,7 @@ internal sealed class PortalDialog : ThemedDialog
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 59));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 123));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 171));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 55));
         var heading = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, Margin = new Padding(0, 0, 0, 10) };
         heading.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 54));
@@ -366,6 +390,8 @@ internal sealed class PortalDialog : ThemedDialog
         AcceptButton = _check;
         _check.Text = "Проверить";
         foreach (var label in _captions.Values) label.ForeColor = _palette.Text;
+        _captions[_key].Text = _key.TextLength == 0 && _savedMark != null
+            ? $"API-ключ   ·   Сохранённая метка {_savedMark}" : "API-ключ";
         _feedback.ShowState("Просмотр и печать", "Проверка без изменений",
             "«Проверить» не меняет текущую базу. «Подключить» сохранит доступ и создаст недостающие папки, если у ключа есть право записи.", _palette.Accent);
     }
@@ -391,6 +417,9 @@ internal sealed class PortalDialog : ThemedDialog
         using var request = new CancellationTokenSource();
         _pending = request;
         var step = PortalStep.Input;
+        var trace = new PortalTrace();
+        _captions[_key].Text = PortalCloud.KeyMark(_key.Text) is { } mark
+            ? $"API-ключ   ·   Метка {mark}" : "API-ключ";
         void Report(PortalStep next)
         {
             step = next;
@@ -405,7 +434,7 @@ internal sealed class PortalDialog : ThemedDialog
         {
             if (connect)
             {
-                var login = await PortalCloud.Connect(_portal.Text, _key.Text, _folder.Text, request.Token, progress: Report);
+                var login = await PortalCloud.Connect(_portal.Text, _key.Text, _folder.Text, request.Token, progress: Report, trace: trace);
                 if (request.IsCancellationRequested || IsDisposed) return;
                 step = PortalStep.Save;
                 _save(login);
@@ -413,11 +442,12 @@ internal sealed class PortalDialog : ThemedDialog
                 DialogResult = DialogResult.OK;
                 return;
             }
-            var found = await PortalCloud.Check(_portal.Text, _key.Text, _folder.Text, request.Token, progress: Report);
+            var found = await PortalCloud.Check(_portal.Text, _key.Text, _folder.Text, request.Token, progress: Report, trace: trace);
             if (request.IsCancellationRequested || IsDisposed) return;
-            _feedback.ShowState("Проверка завершена", found == null ? "Ключ принят, папка пока не найдена" : "Папка доступна для чтения",
+            _feedback.ShowState("Проверка завершена" + trace.Reply, found == null ? "Ключ принят, папка пока не найдена" : "Папка доступна для чтения",
                 found == null ? "Проверьте путь. При подключении приложение попробует создать недостающие папки. Для этого нужны права на запись."
-                              : $"DocSpace принял ключ. ID папки — {found.Folder}. Нажмите «Подключить», чтобы открыть каталог.", _palette.Success);
+                              : $"DocSpace принял ключ. ID папки — {found.Folder}. Нажмите «Подключить», чтобы открыть каталог.",
+                _palette.Success, trace.SuccessReport(found != null), "Запись не проверялась");
             _check.Text = "Проверить ещё раз";
             AcceptButton = _connect;
         }
@@ -441,27 +471,57 @@ internal sealed class PortalFeedback : SurfacePanel
     private readonly Label _stage = CatalogWindow.Caption("", AppFonts.Small, Tone.Muted);
     private readonly Label _title = CatalogWindow.Caption("", AppFonts.Section);
     private readonly Label _hint = CatalogWindow.Caption("", AppFonts.Body);
+    private readonly Label _success = CatalogWindow.Caption("", AppFonts.Small, Tone.Muted);
+    private readonly DeskButton _copy = new("Скопировать отчёт", Glyph.Copy, compact: true)
+        { Anchor = AnchorStyles.Right, Margin = Padding.Empty };
+    private string? _report;
     internal Color Warning { get; }
 
     internal PortalFeedback(Palette palette)
     {
         Warning = SystemInformation.HighContrast ? palette.Text : palette.IsDark ? Color.FromArgb(255, 165, 151) : Color.FromArgb(175, 45, 37);
         Padding = new Padding(17, 10, 17, 9);
-        var lines = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
+        var lines = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4 };
         lines.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         lines.RowStyles.Add(new RowStyle(SizeType.Absolute, 19));
         lines.RowStyles.Add(new RowStyle(SizeType.Absolute, 29));
         lines.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        lines.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+        var actions = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, Margin = Padding.Empty };
+        actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        actions.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        actions.Controls.Add(_success);
+        actions.Controls.Add(_copy);
+        _copy.Click += (_, _) =>
+        {
+            if (_report == null) return;
+            try
+            {
+                Clipboard.SetText(_report);
+                _copy.Text = "Отчёт скопирован";
+            }
+            catch (System.Runtime.InteropServices.ExternalException)
+            {
+                _copy.Text = "Повторить копирование";
+            }
+        };
         lines.Controls.Add(_stage);
         lines.Controls.Add(_title);
         lines.Controls.Add(_hint);
+        lines.Controls.Add(actions);
         Controls.Add(lines);
     }
 
-    internal void ShowIssue(PortalIssue issue) => ShowState(issue.Stage, issue.Title, issue.Hint, Warning);
+    internal void ShowIssue(PortalIssue issue) => ShowState(issue.Stage, issue.Title, issue.Hint, Warning,
+        issue.Report, issue.Progress);
 
-    internal void ShowState(string stage, string title, string hint, Color ink)
+    internal void ShowState(string stage, string title, string hint, Color ink, string? report = null, string progress = "")
     {
+        _report = report;
+        _copy.Visible = report != null;
+        _copy.Text = "Скопировать отчёт";
+        _success.Text = progress.Length != 0 ? progress
+            : report != null ? "Отчёт без адресов и ключей" : "Сравните метку ключа и ID папки на устройствах.";
         _stage.Text = stage;
         _title.ForeColor = ink;
         _title.Text = title;
@@ -473,7 +533,7 @@ internal sealed class PortalFeedback : SurfacePanel
 internal sealed class PortalDetailsDialog : ThemedDialog
 {
     internal PortalDetailsDialog(Palette palette, PortalIssue issue, bool hasCache)
-        : base("Синхронизация DocSpace", new Size(554, 257), palette)
+        : base("Синхронизация DocSpace", new Size(574, 305), palette)
     {
         var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Padding = new Padding(20, 12, 20, 18) };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));

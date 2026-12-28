@@ -17,6 +17,7 @@ internal static class DocSpaceChecks
         await DuplicatesAndErrors();
         await ReadOnlyCheck();
         await Diagnostics();
+        await AccessReports();
         await DownloadErrors();
         Console.WriteLine("OK  DocSpace read-only checks, safe diagnostics, API keys, folder paths, pagination and downloads");
     }
@@ -88,7 +89,7 @@ internal static class DocSpaceChecks
             ("POST folder/77 А", Json(new { id = 16 })),
             ("GET 77/subfolders", Children((8, "А"), (16, "А"))),
             ("GET 77/subfolders", Children()),
-            ("POST folder/77 А", new HttpResponseMessage(HttpStatusCode.Forbidden)),
+            ("POST folder/77 А", ApiDenial()),
             ("GET 77/subfolders", new HttpResponseMessage(HttpStatusCode.Unauthorized)),
             ("GET 77/subfolders", Children((-1, "А"))),
             ("GET 77?count=1&withSubFolders=false", Root(78))));
@@ -107,7 +108,7 @@ internal static class DocSpaceChecks
         var creation = await Reject(Login(), "создания");
         Require(creation.Step == PortalStep.Create && creation.Status == HttpStatusCode.Forbidden);
         await Reject(Login(), "API-ключ");
-        Require((await Reject(Login())).Step == PortalStep.Folder);
+        Require((await Reject(Login())).Step == PortalStep.Search);
         await Reject(Login("77"), "ID");
     }
 
@@ -120,7 +121,7 @@ internal static class DocSpaceChecks
             ("GET 21/subfolders", Children()),
             ("GET 77?count=1&withSubFolders=false", Root(77))));
         var missing = await PortalCloud.Check(Portal, Key, "Коробки/новая/папка", default, client, steps.Add);
-        Require(missing == null && steps.SequenceEqual([PortalStep.Input, PortalStep.Documents, PortalStep.Folder, PortalStep.Folder]));
+        Require(missing == null && steps.SequenceEqual([PortalStep.Input, PortalStep.Documents, PortalStep.Search, PortalStep.Search]));
         var found = await PortalCloud.Check(Portal, Key, "77", default, client);
         Require(found?.Folder == "77");
         using var stop = new CancellationTokenSource();
@@ -134,7 +135,7 @@ internal static class DocSpaceChecks
     {
         foreach (var (code, hint) in new (int, string)[]
         {
-            (302, "перенаправил"), (401, "API-ключ"), (403, "доступа"), (404, "гостевой доступ"),
+            (302, "перенаправил"), (401, "API-ключ"), (403, "без пояснения причины"), (404, "гостевой доступ"),
             (429, "много запросов"), (500, "стороне сервера"), (503, "стороне сервера"), (504, "не успел")
         })
         {
@@ -148,7 +149,7 @@ internal static class DocSpaceChecks
             ("GET @my?count=1", new HttpResponseMessage { Content = new StringContent($"<html>{Key}</html>") }),
             ("GET @my?count=1", Json(new { unexpected = Key })),
             ("GET 77?count=1&withSubFolders=false", new HttpResponseMessage(HttpStatusCode.NotFound)),
-            ("GET 77?count=100&withSubFolders=false&startIndex=0", new HttpResponseMessage(HttpStatusCode.Forbidden))));
+            ("GET 77?count=100&withSubFolders=false&startIndex=0", ApiDenial())));
         for (int i = 0; i < 2; i++)
         {
             var malformed = await Reject(PortalCloud.Check(Portal, Key, "", default, broken), "Ответ");
@@ -179,17 +180,65 @@ internal static class DocSpaceChecks
         Require(cache.Title.Contains("данные базы") && !cache.Message.Contains(Key));
     }
 
+    private static async Task AccessReports()
+    {
+        const string mark = "66BB4 076AF";
+        Require(PortalCloud.KeyMark(Key) == mark && PortalCloud.KeyMark(" bearer  " + Key + " ") == mark);
+        Require(PortalCloud.KeyMark("") == null && PortalCloud.KeyMark("a b") == null);
+        const string target = "GET 77?count=1&withSubFolders=false";
+        static HttpResponseMessage Forbidden(string type, string body) => new(HttpStatusCode.Forbidden)
+            { Content = new StringContent(body, null, type), ReasonPhrase = Key };
+        var limit = Forbidden("application/json", "{}");
+        limit.Headers.Add("X-RateLimit-Remaining", "0");
+        var retry = Forbidden("text/plain", Key);
+        retry.Headers.RetryAfter = new(TimeSpan.FromMinutes(1));
+        var challenge = Forbidden("text/html", Key);
+        challenge.Headers.Add("cf-mitigated", "challenge");
+        using var client = new HttpClient(new Script(
+            (target, Root(77)),
+            ("GET @my?count=1", Root(10)),
+            ("GET 10/subfolders", Forbidden("application/problem+json", "{\"secret\":\"" + Key + "\"}")),
+            ("GET 77/subfolders", Children((81, "Склад"))),
+            ("GET 81?count=1&withSubFolders=false", Forbidden("text/plain", "  <!DOCTYPE html>" + Portal + Key)),
+            (target, challenge), (target, limit), (target, retry), (target, Forbidden("text/plain", Key)),
+            (target, Forbidden("application/json", "<html>" + Key)), ("GET @my?count=1", ApiDenial())));
+        var trace = new PortalTrace();
+        await PortalCloud.Check(Portal, Key, "77", default, client, trace: trace);
+        string report = trace.SuccessReport(true);
+        Require(report.Contains("Windows") && report.Contains("HTTP 200 · JSON") && report.Contains("ID 77")
+            && !report.Contains(Key) && !report.Contains(mark) && !report.Contains("example.test"));
+        var lookup = await Reject(PortalCloud.Check(Portal, Key, "Склад", default, client), "ID");
+        Require(lookup.LastSuccess == PortalStep.Documents && lookup.Step == PortalStep.Search && lookup.Folder == 10
+            && lookup.Report.Contains("Родительская папка · ID 10") && lookup.Report.Contains("HTTP 403 · JSON"));
+        var html = await Reject(PortalCloud.Check(Portal, Key, "77/Склад", default, client), "VPN");
+        Require(html.Step == PortalStep.Folder && html.LastSuccess == PortalStep.Search && html.Folder == 81
+            && html.Format == "HTML" && !html.Report.Contains("Склад"));
+        Task<CloudLogin?> Direct() => PortalCloud.Check(Portal, Key, "77", default, client);
+        await Reject(Direct(), "в браузере");
+        await Reject(Direct(), "Лимит запросов");
+        Require((await Reject(Direct(), "повторить позже")).Report.Contains("1 мин."));
+        var plain = await Reject(Direct(), "метку ключа");
+        Require(plain.LastSuccess == null && plain.Format == "Текст" && plain.Folder == 77 && plain.Field == PortalField.None);
+        Require((await Reject(Direct(), "VPN")).Format == "HTML");
+        var reset = await Reject(PortalCloud.Check(Portal, Key, "", default, client, trace: trace), "доступа");
+        Require(reset.LastSuccess == null && reset.Folder == null);
+    }
+
     private static async Task DownloadErrors()
     {
         const string signed = "https://cdn.example.test/path?secret=" + Key;
         using var client = new HttpClient(new Script(
-            ("GET file/1/presigneduri", new HttpResponseMessage(HttpStatusCode.Forbidden)),
+            ("GET file/1/presigneduri", ApiDenial()),
+            ("GET file/1/presigneduri", Json(signed)),
+            ("GET " + signed, new HttpResponseMessage(HttpStatusCode.Forbidden)),
             ("GET file/1/presigneduri", Json(signed)),
             ("GET " + signed, new HttpResponseMessage(HttpStatusCode.Unauthorized)),
             ("GET file/1/presigneduri", Json(signed)),
             ("GET " + signed, new HttpResponseMessage { Content = new StringContent(Key, null, "text/html") })));
         var cloud = new PortalCloud(Portal, "77", "Bearer " + Key, client);
         Require((await Reject(cloud.Download("1", default), "скачивание")).Step == PortalStep.Link);
+        var denied = await Reject(cloud.Download("1", default), "ссылку");
+        Require(denied.LastSuccess == PortalStep.Link && denied.Folder == 77 && denied.Status == HttpStatusCode.Forbidden);
         var expired = await Reject(cloud.Download("1", default), "ссылку");
         Require(expired.Step == PortalStep.Download && !expired.Message.Contains("API-ключ"));
         Require((await Reject(cloud.Download("1", default), "скачивании")).Step == PortalStep.Download);
@@ -219,12 +268,16 @@ internal static class DocSpaceChecks
         catch (PortalIssue issue)
         {
             Require((hint == null || issue.Message.Contains(hint)) && !issue.ToString().Contains(Key)
-                && !issue.Message.Contains("https://") && !issue.Stage.Contains(Key));
+                && !issue.Message.Contains("https://") && !issue.Stage.Contains(Key) && !issue.Report.Contains(Key)
+                && !issue.Report.Contains(PortalCloud.KeyMark(Key)!) && !issue.Report.Contains("example.test")
+                && !issue.Report.Contains("https://"));
             return issue;
         }
         throw new Exception("Invalid DocSpace configuration was accepted.");
     }
 
+    private static HttpResponseMessage ApiDenial() => new(HttpStatusCode.Forbidden)
+        { Content = JsonContent.Create(new { error = Key }) };
     private static HttpResponseMessage Root(int id) => Json(new { current = new { id } });
     private static HttpResponseMessage Children(params (int id, string title)[] children) =>
         Json(children.Select(child => new { child.id, child.title }));

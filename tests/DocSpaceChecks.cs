@@ -20,6 +20,8 @@ internal static class DocSpaceChecks
         await AccessReports();
         await DownloadErrors();
         await RenewDownloadLinks();
+        await PortalHandlerDownloads();
+        Console.WriteLine("OK  DocSpace handler authorization, exact file and origin, redirect isolation and safe reports");
         Console.WriteLine("OK  Signed link renewal, cancellation, bounded retries and credential isolation");
         Console.WriteLine("OK  DocSpace read-only checks, safe diagnostics, API keys, folder paths, pagination and downloads");
     }
@@ -322,6 +324,78 @@ internal static class DocSpaceChecks
         throw new Exception("Cancellation after link refusal should prevent renewal.");
     }
 
+    private static async Task PortalHandlerDownloads()
+    {
+        const string lookup = "GET file/33/presigneduri";
+        const string handler = "/filehandler.ashx";
+        const string args = "?action=stream&fileid=33&version=2&stream_auth=tok%2Ben%2Fabc%3D%3D";
+        const string signed = Portal + handler + args;
+        const string alternate = "/Products/Files/HttpHandlers/filehandler.ashx?authkey=secret%2B%2F=&fileid=33&action=download";
+        const string cdn = "https://cdn.example.test" + handler + args;
+        static HttpResponseMessage Ok() => new() { Content = new ByteArrayContent([1, 2, 3]) };
+        static HttpResponseMessage RedirectTo(string target) => new(HttpStatusCode.Found) { Headers = { Location = new Uri(target) } };
+
+        foreach (var (host, raw) in new[]
+        {
+            (Portal, signed), (Portal, handler + args), (Portal, alternate),
+            (Portal, Portal + ":443" + handler + args), (Portal + ":8443", Portal + ":8443" + handler + args)
+        })
+        {
+            var script = new Script((lookup, Json(raw)), ("KEY GET " + new Uri(new Uri(host), raw).AbsoluteUri, Ok()))
+                { ApiPortal = host };
+            using var client = new HttpClient(script);
+            var storage = new PortalCloud(host, "77", "Bearer " + Key, client);
+            Require((await storage.Download("33", default)).SequenceEqual(new byte[] { 1, 2, 3 }) && script.Calls == 2);
+        }
+
+        // A normalized path alone must never turn a download into a credentialed request.
+        foreach (string raw in new[]
+        {
+            cdn, Portal + ":8443" + handler + args, "//inventory.example.test" + handler + args,
+            Portal + "/other.ashx" + args, Portal + "/files/../filehandler.ashx" + args,
+            Portal + "/%66ilehandler.ashx" + args, "/filehandler%2Eashx" + args, Portal + "/foo\\..\\filehandler.ashx" + args,
+            signed + "#part", signed + "&extra=secret", signed + "&fileid=33", signed + "&action=stream",
+            signed + "&version=2", signed + "&stream_auth=secret", signed + "&FileId=33", signed + "&",
+            signed.Replace("fileid=33", "fileid=34"), signed.Replace("fileid=33", "fileid=033"),
+            signed.Replace("fileid=33", "fileid=%33%33"), signed.Replace("version=2", "version=-2"),
+            signed.Replace("action=stream", "action=other"), signed.Replace("action=stream&", ""),
+            signed.Replace("&fileid=33", ""), signed.Replace("fileid", "%66ileid"), signed + ";extra=secret"
+        })
+        {
+            var script = new Script((lookup, Json(raw)), ("GET " + new Uri(new Uri(Portal), raw).AbsoluteUri, Ok()));
+            using var client = new HttpClient(script);
+            var storage = new PortalCloud(Portal, "77", "Bearer " + Key, client);
+            Require((await storage.Download("33", default)).Length == 3 && script.Calls == 2);
+        }
+
+        foreach (string raw in new[] { signed.Replace("https://", "http://"), signed.Replace("https://", "https://user@") })
+        {
+            var script = new Script((lookup, Json(raw)));
+            using var client = new HttpClient(script);
+            var issue = await Reject(new PortalCloud(Portal, "77", "Bearer " + Key, client).Download("33", default));
+            Require(issue.Step == PortalStep.Download && script.Calls == 1);
+        }
+
+        using var rejected = new HttpClient(new Script(
+            (lookup, Json(signed)), ("KEY GET " + signed, ApiDenial()),
+            (lookup, Json(alternate)), ("KEY GET " + Portal + alternate, ApiDenial()),
+            (lookup, Json(signed)), ("KEY GET " + signed, RedirectTo(Portal + alternate)),
+            ("GET " + Portal + alternate, new HttpResponseMessage(HttpStatusCode.NotFound)),
+            (lookup, Json(signed)), ("KEY GET " + signed, RedirectTo(cdn)), ("GET " + cdn, Ok()),
+            (lookup, Json(cdn)), ("GET " + cdn, RedirectTo(signed)), ("GET " + signed, Ok()),
+            (lookup, Json(signed)), ("KEY GET " + signed, ApiDenial()),
+            (lookup, Json(cdn)), ("GET " + cdn, Ok())));
+        var storageWithRetry = new PortalCloud(Portal, "77", "Bearer " + Key, rejected);
+        var second = await Reject(storageWithRetry.Download("33", default), "новую ссылку");
+        Require(second.Status == HttpStatusCode.Forbidden && second.Report.Contains("С ключом портала")
+            && second.Report.Contains("Повтор после HTTP 403") && !second.Report.Contains("secret")
+            && !second.Report.Contains("stream_auth") && !second.Report.Contains("authkey"));
+        var redirected = await Reject(storageWithRetry.Download("33", default));
+        Require(redirected.Status == HttpStatusCode.NotFound && redirected.Report.Contains("По временной ссылке")
+            && redirected.Report.Contains("Переходов 1") && !redirected.Report.Contains("С ключом портала"));
+        for (int i = 0; i < 3; i++) Require((await storageWithRetry.Download("33", default)).Length == 3);
+    }
+
     private static async Task<PortalIssue> Reject(Task result, string? hint = null)
     {
         try { await result; }
@@ -359,11 +433,14 @@ internal static class DocSpaceChecks
     {
         private int _index;
         internal int Calls => _index;
+        internal string ApiPortal { get; init; } = Portal;
         internal Action? OnDownload { get; init; }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken stop)
         {
             string target = request.RequestUri!.AbsoluteUri;
-            const string api = Portal + "/api/2.0/files/";
+            string api = ApiPortal + "/api/2.0/files/";
+            var step = steps[_index++];
+            bool handlerWithKey = step.Expected.StartsWith("KEY ", StringComparison.Ordinal);
             bool apiRequest = target.StartsWith(api, StringComparison.Ordinal);
             if (apiRequest)
             {
@@ -372,7 +449,8 @@ internal static class DocSpaceChecks
             }
             else
             {
-                Require(request.Headers.Authorization == null && !request.Headers.Contains("Cookie"));
+                Require(!request.Headers.Contains("Cookie"));
+                Require(request.Headers.Authorization?.ToString() == (handlerWithKey ? "Bearer " + Key : null));
                 OnDownload?.Invoke();
             }
             if (!apiRequest || target.EndsWith("/presigneduri", StringComparison.Ordinal))
@@ -383,8 +461,7 @@ internal static class DocSpaceChecks
                 Require(body.RootElement.EnumerateObject().Count() == 1);
                 target += " " + body.RootElement.GetProperty("title").GetString();
             }
-            var step = steps[_index++];
-            Require($"{request.Method} {target}" == step.Expected);
+            Require($"{request.Method} {target}" == (handlerWithKey ? step.Expected[4..] : step.Expected));
             return step.Reply;
         }
     }

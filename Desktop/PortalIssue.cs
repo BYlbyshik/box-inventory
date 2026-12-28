@@ -15,6 +15,7 @@ internal sealed class PortalTrace
     internal int? FileId { get; set; }
     internal HttpStatusCode? PreviousStatus { get; set; }
     internal bool External { get; set; }
+    internal bool WithPortalKey { get; set; }
     internal int Redirects { get; set; }
     internal PortalStep? LastSuccess { get; set; }
     internal HttpStatusCode? Status { get; private set; }
@@ -38,7 +39,7 @@ internal sealed class PortalTrace
         Folder = int.TryParse(folder, out var id) && id > 0 ? id : null;
         Status = null;
         Format = null;
-        External = RateLimited = Challenge = WaitRequested = false;
+        External = WithPortalKey = RateLimited = Challenge = WaitRequested = false;
         Redirects = 0;
         RetrySeconds = 0;
     }
@@ -127,6 +128,7 @@ internal sealed class PortalIssue(PortalStep step, string title, string hint,
             if (step == PortalStep.Download)
             {
                 _fileDetails += Environment.NewLine + (trace.External ? "Другой сервер" : "Сервер портала");
+                _fileDetails += trace.WithPortalKey ? " · С ключом портала" : " · По временной ссылке";
                 if (trace.Redirects > 0) _fileDetails += $" · Переходов {trace.Redirects}";
             }
             if (trace.PreviousStatus is { } refused)

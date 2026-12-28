@@ -47,6 +47,7 @@ public final class DocSpaceHttpChecks {
         final String method, url, body;
         final int status;
         final boolean signed;
+        boolean portalHandler;
         String remaining, retryAfter, mitigation, location;
         int bytesRead;
 
@@ -116,7 +117,7 @@ public final class DocSpaceHttpChecks {
             String auth = getRequestProperty("Authorization");
             if (reply.signed || reply.url.endsWith("/presigneduri"))
                 check(!getUseCaches(), "Signed link or file request still permits cached responses");
-            if (reply.signed) {
+            if (reply.signed && !reply.portalHandler) {
                 check(auth == null, "API key forwarded to file server");
             } else {
                 check("Bearer demo-only".equals(auth), "Missing or malformed Bearer header");
@@ -159,7 +160,7 @@ public final class DocSpaceHttpChecks {
         String text = report.toLowerCase(Locale.ROOT);
         check(text.contains("1.9.0") && text.contains("android") && text.contains("wi-fi"), "Missing client details");
         for (String secret : new String[]{"demo-only", "temporary-secret", "private-response", "example.test",
-                "privatefolder", "https://", "renewed-secret", "portal-secret", ID, "8f3e5 c363b", "8f3e5c363b"}) {
+                "privatefolder", "https://", "renewed-secret", "portal-secret", "stream-secret", "handler-secret", ID, "8f3e5 c363b", "8f3e5c363b"}) {
             check(!text.contains(secret), "Report exposed private data");
         }
         return text;
@@ -184,6 +185,7 @@ public final class DocSpaceHttpChecks {
             String text = (issue.title + " " + issue.detail + " " + issue.hint).toLowerCase(Locale.ROOT);
             check(!text.contains("demo-only") && !text.contains("temporary-secret")
                     && !text.contains("renewed-secret") && !text.contains("portal-secret")
+                    && !text.contains("stream-secret") && !text.contains("handler-secret")
                     && !text.contains("private-response"), "Unsafe data in error message");
             if (retried) {
                 String detail = issue.detail.toLowerCase(Locale.ROOT);
@@ -235,7 +237,76 @@ public final class DocSpaceHttpChecks {
     }
 
     private static void link(String url) {
-        get("file/30/presigneduri", "\"" + url + "\"");
+        get("file/30/presigneduri", JSONObject.quote(url));
+    }
+
+    private static Reply handler(String url, int status, String body) {
+        Reply reply = expect("GET", url, status, body);
+        reply.portalHandler = true;
+        return reply;
+    }
+
+    private static void handlerChecks() throws Exception {
+        DocSpace client = new DocSpace(HOST, "demo-only");
+        CloudStorage.Portal cloud = new CloudStorage.Portal(client, "44");
+        byte[] expected = "DEMO-BYTES".getBytes(StandardCharsets.UTF_8);
+        String path = "/filehandler.ashx";
+        String query = "?action=stream&fileid=30&version=2&stream_auth=stream-secret%2B%2F%3D";
+        String stream = HOST + path + query;
+        String download = HOST + "/Products/Files/HttpHandlers/filehandler.ashx?fileid=30&action=download&authkey=handler-secret";
+
+        for (String url : new String[]{stream, download, HOST + ":443" + path + "?action=stream&fileid=30", path + query}) {
+            link(url);
+            handler(url.startsWith("/") ? HOST + url : url.replace(HOST + ":443/", HOST + "/"), 200, "DEMO-BYTES");
+            check(Arrays.equals(cloud.download("30"), expected) && replies.isEmpty(), "Portal handler not read");
+        }
+
+        link(stream);
+        handler(stream, 200, "DEMO-BYTES");
+        DocSpaceReport result = client.checkDownload("44", "30");
+        check(result.success && replies.isEmpty() && result.detail.contains("С ключом портала"),
+                "Portal handler probe failed or missing access method");
+        safeReport(result.report("1.9.0", 37, "Wi-Fi"));
+        link(download);
+        handler(download, 403, HTML);
+        failure(client, DOWNLOAD, 403, false, () -> client.checkDownload("44", "30"));
+
+        // The target may be a valid portal handler itself. A redirect never grants it the key.
+        for (String target : new String[]{SIGNED, download}) {
+            link(stream);
+            handler(stream, 302, "").location = target;
+            expect("GET", target, 200, "DEMO-BYTES");
+            check(Arrays.equals(cloud.download("30"), expected) && replies.isEmpty(), "Handler redirect failed");
+        }
+        link(SIGNED);
+        expect("GET", SIGNED, 307, "").location = stream;
+        expect("GET", stream, 200, "DEMO-BYTES");
+        check(Arrays.equals(cloud.download("30"), expected) && replies.isEmpty(), "CDN redirect failed");
+
+        // Unrecognized URLs may be rejected before the request or opened anonymously. The stub
+        // checks the header independently of the client and fails with AssertionError on a leak.
+        for (String url : new String[]{
+                HOST + ":8443" + path + query, HOST + ".other.test" + path + query,
+                "https://cdn.example.test" + path + query, "https://user@portal.example.test" + path + query,
+                HOST + "/other" + path + query, HOST + path + "/extra" + query,
+                HOST + "/%66ilehandler.ashx" + query, HOST + "/%5Cfilehandler.ashx" + query,
+                HOST + "/\\filehandler.ashx" + query, stream + "#fragment",
+                HOST + path + "?action=stream", HOST + path + "?fileid=30",
+                stream.replace("stream&", "preview&"), stream.replace("fileid=30", "fileid=31"),
+                stream.replace("fileid=30", "fileid=030"), stream.replace("version=2", "version=2a"),
+                stream + "&fileid=30", stream + "&action=download", stream + "&version=2",
+                stream + "&stream_auth=again", download + "&authkey=again", stream + "&extra=1",
+                stream + ";action=download", stream + "?fileid=31", stream + "&FileId=30"}) {
+            link(url);
+            Reply anonymous = expect("GET", url, 200, "DEMO-BYTES");
+            try {
+                cloud.download("30");
+            } catch (IllegalArgumentException | IOException rejected) {
+                if (replies.peek() == anonymous) replies.removeFirst();
+            }
+            check(replies.isEmpty(), "Unexpected portal handler response sequence");
+        }
+        System.out.println("OK  Android portal handler authorization, strict origin, route, parameters and redirects");
     }
 
     private static void signedDownloadChecks() throws Exception {
@@ -256,7 +327,7 @@ public final class DocSpaceHttpChecks {
             failure(client, DOWNLOAD, status, false, () -> cloud.download("30"), true);
         }
 
-        // Even a signed target on the portal itself, before or after a redirect, gets no API key.
+        // Other signed targets on the portal, before or after a redirect, get no API key.
         link(SIGNED);
         expect("GET", SIGNED, 302, "").location = SAME_ORIGIN;
         expect("GET", SAME_ORIGIN, 403, DENIED);
@@ -405,6 +476,7 @@ public final class DocSpaceHttpChecks {
         get("44", LISTING);
         check("30".equals(cloud.list().get(ID)), "Missing journal entry");
         signedDownloadChecks();
+        handlerChecks();
         link(SIGNED);
         expect("GET", SIGNED, 200, "DEMO-BYTES");
         check(Arrays.equals(cloud.download("30"), "DEMO-BYTES".getBytes(StandardCharsets.UTF_8)), "Bad download");

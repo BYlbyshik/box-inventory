@@ -13,7 +13,9 @@ import java.net.HttpURLConnection;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
 
@@ -196,14 +198,62 @@ final class DocSpace implements DocSpacePath.Folders {
         }
     }
 
+    private boolean samePortal(URI address) {
+        return "https".equalsIgnoreCase(address.getScheme()) && address.getRawUserInfo() == null
+                && portal.getHost().equalsIgnoreCase(address.getHost())
+                && (portal.getPort() < 0 ? 443 : portal.getPort()) == (address.getPort() < 0 ? 443 : address.getPort());
+    }
+
+    // Some portals require a Bearer header even on their own presigned stream. Treat every
+    // returned URL as untrusted. Only the exact handler for the requested ID can use the key.
+    private boolean portalFileHandler(URI link, URI address, String id) {
+        if (!samePortal(address) || link.getRawFragment() != null || link.getRawQuery() == null) return false;
+        if (link.getRawAuthority() != null && !link.isAbsolute()) return false;
+        String path = link.getRawPath();
+        if (!"/filehandler.ashx".equals(path)
+                && !"/Products/Files/HttpHandlers/filehandler.ashx".equals(path)) return false;
+        if (!path.equals(address.getRawPath())) return false;
+        Set<String> seen = new HashSet<>();
+        for (String part : link.getRawQuery().split("&", -1)) {
+            int split = part.indexOf('=');
+            if (split < 1 || split == part.length() - 1 || part.indexOf(';') >= 0 || part.indexOf('?') >= 0) return false;
+            String name = part.substring(0, split);
+            String value = part.substring(split + 1);
+            if (!seen.add(name)) return false;
+            switch (name) {
+                case "fileid":
+                    if (!value.equals(id)) return false;
+                    break;
+                case "action":
+                    if (!value.equals("stream") && !value.equals("download")) return false;
+                    break;
+                case "version":
+                    if (!value.matches("[0-9]+")) return false;
+                    break;
+                case "stream_auth":
+                case "authkey":
+                    break;
+                default: return false;
+            }
+        }
+        return seen.contains("fileid") && seen.contains("action");
+    }
+
     private <T> T downloadOnce(String id, Reader<T> reader) throws Exception {
         begin(Step.LINK);
         HttpURLConnection lookup = connect(portal.resolve("api/2.0/files/file/" + DocSpacePath.numericId(id) + "/presigneduri"), true);
         URI source;
+        boolean portalHandler;
         try {
             Object link = json(lookup).get("response");
             if (!(link instanceof String) || ((String) link).trim().isEmpty()) throw new IllegalArgumentException();
-            source = portal.resolve((String) link);
+            URI returned = URI.create((String) link);
+            source = portal.resolve(returned);
+            portalHandler = portalFileHandler(returned, source, id);
+            if (portalHandler) {
+                // Use the configured authority, never the one supplied in a response.
+                source = portal.resolve(returned.getRawPath() + "?" + returned.getRawQuery());
+            }
         } finally {
             lookup.disconnect();
         }
@@ -213,11 +263,13 @@ final class DocSpace implements DocSpacePath.Folders {
             if (!"https".equalsIgnoreCase(source.getScheme()) || source.getHost() == null || source.getUserInfo() != null) {
                 throw new IllegalArgumentException();
             }
-            HttpURLConnection download = connect(source, false);
+            trace.begin(Step.DOWNLOAD);
+            trace.external = !samePortal(source);
+            trace.redirects = attempt;
+            boolean authorize = attempt == 0 && portalHandler && !trace.external;
+            HttpURLConnection download = connect(source, authorize);
             try {
-                trace.begin(Step.DOWNLOAD);
-                trace.external = !portal.getAuthority().equalsIgnoreCase(source.getAuthority());
-                trace.redirects = attempt;
+                trace.portalAuth = authorize;
                 int status = download.getResponseCode();
                 trace.response(download, status);
                 if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
@@ -248,13 +300,13 @@ final class DocSpace implements DocSpacePath.Folders {
         connection.setInstanceFollowRedirects(false);
         connection.setUseCaches(false);
         connection.setRequestProperty("User-Agent", "BoxInventory/Android");
-        if (!authenticated || trace.step == Step.LINK)
+        if (trace.step == Step.DOWNLOAD || trace.step == Step.LINK)
             connection.setRequestProperty("Cache-Control", "no-cache, no-store");
         connection.setConnectTimeout(15_000);
         connection.setReadTimeout(35_000);
         if (authenticated) {
             connection.setRequestProperty("Authorization", authorization);
-            connection.setRequestProperty("Accept", "application/json");
+            if (trace.step != Step.DOWNLOAD) connection.setRequestProperty("Accept", "application/json");
         }
         return connection;
     }

@@ -232,7 +232,7 @@ internal sealed class DriveCloud(string clientId, string clientSecret, string re
 internal sealed class PortalCloud(string portal, string folder, string authorization, HttpClient? transport = null) : CloudStorage
 {
     internal const string DefaultFolder = "Коробки";
-    // The portal's credentials are for API calls only, including when a download uses the same host.
+    // Redirects are followed explicitly. The portal key never travels in cookies or follows a redirect.
     private static readonly HttpClient PortalHttp = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
         { Timeout = TimeSpan.FromSeconds(30) };
     private readonly Uri _host = ParsePortal(portal);
@@ -429,6 +429,50 @@ internal sealed class PortalCloud(string portal, string folder, string authoriza
             request.Headers.CacheControl = new() { NoCache = true, NoStore = true };
         }
 
+        private bool SameOrigin(Uri target) => target.Scheme == Uri.UriSchemeHttps && target.Port == portal.Port
+            && target.Host.Equals(portal.Host, StringComparison.OrdinalIgnoreCase);
+
+        // Check the original spelling too. Uri alone normalizes encoded path characters and dot segments.
+        private bool IsPortalHandler(string raw, Uri target, string id)
+        {
+            if (!SameOrigin(target) || target.UserInfo.Length != 0 || raw.Contains('#') || raw.Contains('\\')
+                || raw.Any(c => char.IsControl(c) || char.IsWhiteSpace(c)) || !target.IsWellFormedOriginalString()) return false;
+            int query = raw.IndexOf('?');
+            if (query < 0) return false;
+            string path = raw[..query];
+            const string https = "https://";
+            if (path.StartsWith(https, StringComparison.OrdinalIgnoreCase))
+            {
+                int slash = path.IndexOf('/', https.Length);
+                if (slash < 0) return false;
+                string authority = path[https.Length..slash];
+                if (!authority.Equals(portal.Authority, StringComparison.OrdinalIgnoreCase)
+                    && !(portal.IsDefaultPort && authority.Equals(portal.Host + ":443", StringComparison.OrdinalIgnoreCase))) return false;
+                path = path[slash..];
+            }
+            if (path is not ("/filehandler.ashx" or "/Products/Files/HttpHandlers/filehandler.ashx")
+                || target.AbsolutePath != path) return false;
+
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string field in raw[(query + 1)..].Split('&'))
+            {
+                int separator = field.IndexOf('=');
+                if (separator <= 0 || separator == field.Length - 1) return false;
+                string name = field[..separator], value = field[(separator + 1)..];
+                if (!seen.Add(name)) return false;
+                bool allowed = name switch
+                {
+                    "action" => value is "stream" or "download",
+                    "fileid" => value == id,
+                    "version" => value.All(char.IsAsciiDigit),
+                    "stream_auth" or "authkey" => !value.Contains(';') && !value.Contains('?'),
+                    _ => false
+                };
+                if (!allowed) return false;
+            }
+            return seen.Contains("action") && seen.Contains("fileid");
+        }
+
         internal async Task<byte[]> Download(string folderId, string id, CancellationToken stop)
         {
             _trace.FileId = int.Parse(Id(id));
@@ -448,20 +492,24 @@ internal sealed class PortalCloud(string portal, string folder, string authoriza
 
         private async Task<byte[]> DownloadOnce(string folderId, string id, CancellationToken stop)
         {
-            Uri signed = await Send(PortalStep.Link, $"file/{id}/presigneduri", stop, data =>
+            var link = await Send(PortalStep.Link, $"file/{id}/presigneduri", stop, data =>
             {
-                if (string.IsNullOrWhiteSpace(data.GetString())) throw new InvalidDataException();
-                return new Uri(portal, data.GetString()!);
+                string? raw = data.GetString();
+                if (string.IsNullOrWhiteSpace(raw)) throw new InvalidDataException();
+                var target = new Uri(portal, raw);
+                return (Url: target, PortalHandler: IsPortalHandler(raw, target, id));
             }, folderId: folderId);
+            Uri signed = link.Url;
             try
             {
                 for (int attempt = 0; attempt < 5; attempt++)
                 {
                     stop.ThrowIfCancellationRequested();
                     _trace.Begin(folderId);
-                    _trace.External = !portal.Authority.Equals(signed.Authority, StringComparison.OrdinalIgnoreCase);
+                    _trace.External = !SameOrigin(signed);
                     _trace.Redirects = attempt;
-                    using var download = Request(HttpMethod.Get, signed);
+                    _trace.WithPortalKey = attempt == 0 && link.PortalHandler;
+                    using var download = Request(HttpMethod.Get, signed, _trace.WithPortalKey ? authorization : null);
                     BypassCache(download);
                     using var data = await client.SendAsync(download, HttpCompletionOption.ResponseHeadersRead, stop);
                     await _trace.Observe(data, stop);

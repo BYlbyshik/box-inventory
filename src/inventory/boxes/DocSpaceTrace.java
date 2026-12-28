@@ -17,7 +17,7 @@ final class DocSpaceTrace {
     String passed = "";
     String file = "";
     int previousStatus, redirects;
-    boolean external;
+    boolean external, portalAuth;
     boolean limit, challenge;
     int retrySeconds;
 
@@ -33,7 +33,7 @@ final class DocSpaceTrace {
             previousStatus = 0;
         }
         redirects = 0;
-        external = false;
+        external = portalAuth = false;
         code = retrySeconds = 0;
         type = "";
         limit = challenge = false;
@@ -98,6 +98,7 @@ final class DocSpaceTrace {
         if (!file.isEmpty()) text.append("\nФайл · ID ").append(file);
         if (step == Step.DOWNLOAD) {
             text.append(external ? "\nДругой сервер" : "\nСервер портала");
+            text.append(portalAuth ? " · С ключом портала" : " · По временной ссылке");
             if (redirects > 0) text.append(" · Переходов ").append(redirects);
         }
         if (previousStatus > 0) text.append("\nПовтор после HTTP ").append(previousStatus);

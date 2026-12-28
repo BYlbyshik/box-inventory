@@ -133,7 +133,10 @@ final class SyncController {
     }
     boolean portalConnected() { return saved("mode", "").equals("docspace"); }
 
-    DocSpaceReport checkSavedFolder() throws DocSpaceIssue {
+    DocSpaceReport checkSavedFolder() throws DocSpaceIssue { return checkSaved(null); }
+
+    // A null file asks for a folder check. An empty ID selects the largest inventory file ID.
+    DocSpaceReport checkSaved(String file) throws DocSpaceIssue {
         final DocSpace client;
         final String folder;
         synchronized (network) {
@@ -146,7 +149,17 @@ final class SyncController {
             }
         }
         try {
-            return client.success(client.check(folder));
+            if (file == null) return client.success(client.check(folder));
+            Map<String, String> files = new CloudStorage.Portal(client, folder).list();
+            if (file.isEmpty() && !files.isEmpty())
+                file = java.util.Collections.max(files.values(), java.util.Comparator.comparingInt(Integer::parseInt));
+            if (!files.containsValue(file)) {
+                String hint = files.isEmpty() ? "В папке пока нет файлов базы для проверки."
+                        : "Проверьте ID файла в отчёте второго телефона и ID общей папки.";
+                return new DocSpaceReport("Файл базы не найден", client.trace.detail("Список файлов получен"),
+                        hint, client.comparison(), false);
+            }
+            return client.checkDownload(folder, file);
         } catch (Exception failure) {
             throw client.issue(failure);
         }

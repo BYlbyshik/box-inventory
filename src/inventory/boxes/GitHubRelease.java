@@ -45,7 +45,25 @@ final class GitHubRelease {
         Unavailable(String message) { super(message); }
     }
 
-    static String parse(JSONObject release) throws Exception {
+    /** Persist only these validated values. Never follow a URL restored from preferences. */
+    static final class Asset {
+        final String version, sha256;
+        final long size;
+
+        private Asset(String version, long size, String sha256) {
+            this.version = version;
+            this.size = size;
+            this.sha256 = sha256;
+        }
+
+        static Asset restore(String version, long size, String sha256) {
+            if (version == null || !VERSION.matcher(version).matches() || size < 1 || size > 256L * 1024 * 1024
+                    || sha256 == null || !sha256.matches("[0-9a-f]{64}")) return null;
+            return new Asset(version, size, sha256);
+        }
+    }
+
+    static Asset parse(JSONObject release) throws Exception {
         String tag = release.getString("tag_name");
         if (!Boolean.FALSE.equals(release.get("draft")) || !Boolean.FALSE.equals(release.get("prerelease"))
                 || !tag.startsWith("v") || !VERSION.matcher(tag.substring(1)).matches()) {
@@ -55,10 +73,15 @@ final class GitHubRelease {
         JSONArray assets = release.getJSONArray("assets");
         for (int i = 0; i < assets.length(); i++) {
             JSONObject asset = assets.getJSONObject(i);
-            if (APK.equals(asset.optString("name")) && "uploaded".equals(asset.optString("state"))
-                    && asset.optLong("size", 0) > 0 && download(version).equals(asset.optString("browser_download_url"))) {
-                return version;
-            }
+            if (!APK.equals(asset.optString("name")) || !"uploaded".equals(asset.optString("state"))
+                    || !download(version).equals(asset.optString("browser_download_url"))) continue;
+            String digest = asset.optString("digest");
+            Object size = asset.opt("size");
+            if (!(size instanceof Integer || size instanceof Long) || !digest.startsWith("sha256:"))
+                throw new Unavailable("У выпуска нет размера или контрольной суммы APK. Повторите проверку позже.");
+            Asset result = Asset.restore(version, ((Number) size).longValue(), digest.substring(7));
+            if (result == null) throw new Unavailable("Неверный размер или контрольная сумма APK на GitHub.");
+            return result;
         }
         throw new Unavailable("APK пока недоступен. Проверьте позже.");
     }
@@ -106,7 +129,7 @@ final class GitHubRelease {
         return "HTTP " + code + " · " + reason;
     }
 
-    private static String errorBody(HttpURLConnection request) {
+    static String errorBody(HttpURLConnection request) {
         try (InputStream input = request.getErrorStream()) {
             if (input == null) return "";
             byte[] data = new byte[16384];
@@ -120,7 +143,7 @@ final class GitHubRelease {
         } catch (IOException ignored) { return ""; }
     }
 
-    static String fetch() throws Exception {
+    static Asset fetch() throws Exception {
         HttpURLConnection request = (HttpURLConnection) new URL(API).openConnection();
         request.setInstanceFollowRedirects(false);
         request.setConnectTimeout(8_000);

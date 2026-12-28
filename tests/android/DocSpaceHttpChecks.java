@@ -28,6 +28,8 @@ public final class DocSpaceHttpChecks {
     private static final String HOST = "https://portal.example.test";
     private static final String FILES = HOST + "/api/2.0/files/";
     private static final String SIGNED = "https://cdn.example.test/content?signature=temporary-secret";
+    private static final String REISSUED = "https://cdn.example.test/content?signature=renewed-secret";
+    private static final String SAME_ORIGIN = HOST + "/download?signature=portal-secret";
     private static final String ID = "8e2d14c9-5bb3-424c-9898-7f6d99114023";
     private static final String PATH = "Склад-PrivateFolder/Коробки";
     private static final String LABEL = "8F3E5 C363B";
@@ -44,11 +46,14 @@ public final class DocSpaceHttpChecks {
     private static final class Reply {
         final String method, url, body;
         final int status;
-        String remaining, retryAfter, mitigation;
+        final boolean signed;
+        String remaining, retryAfter, mitigation, location;
+        int bytesRead;
 
         Reply(String method, String path, int status, String body) {
             this.method = method;
-            this.url = path.equals(SIGNED) ? SIGNED : FILES + path;
+            signed = path.startsWith("https://");
+            this.url = signed ? path : FILES + path;
             this.status = status;
             this.body = body;
         }
@@ -79,7 +84,7 @@ public final class DocSpaceHttpChecks {
             reply = replies.poll();
             check(reply != null, "Unexpected request");
             String actual = url.toString();
-            check(actual.equals(reply.url) || (!reply.url.equals(SIGNED) && actual.startsWith(reply.url + "?")),
+            check(actual.equals(reply.url) || (!reply.signed && actual.startsWith(reply.url + "?")),
                     "Wrong endpoint, expected " + reply.url);
             check(!actual.contains("demo-only"), "API key in URL");
         }
@@ -88,9 +93,10 @@ public final class DocSpaceHttpChecks {
         @Override public String getContentType() {
             if (reply.body.equals(HTML)) return "text/html; charset=utf-8";
             if (reply.body.startsWith("{")) return "application/json; charset=utf-8";
-            return reply.url.equals(SIGNED) ? "application/octet-stream" : "text/plain";
+            return reply.signed ? "application/octet-stream" : "text/plain";
         }
         @Override public String getHeaderField(String name) {
+            if ("Location".equalsIgnoreCase(name)) return reply.location;
             if ("Content-Type".equalsIgnoreCase(name)) return getContentType();
             if ("X-RateLimit-Remaining".equalsIgnoreCase(name)) return reply.remaining;
             if ("cf-mitigated".equalsIgnoreCase(name)) return reply.mitigation;
@@ -108,7 +114,9 @@ public final class DocSpaceHttpChecks {
             check(reply.method.equals(getRequestMethod()), "Wrong HTTP method");
             check(!getInstanceFollowRedirects(), "Automatic redirect enabled");
             String auth = getRequestProperty("Authorization");
-            if (reply.url.equals(SIGNED)) {
+            if (reply.signed || reply.url.endsWith("/presigneduri"))
+                check(!getUseCaches(), "Signed link or file request still permits cached responses");
+            if (reply.signed) {
                 check(auth == null, "API key forwarded to file server");
             } else {
                 check("Bearer demo-only".equals(auth), "Missing or malformed Bearer header");
@@ -129,7 +137,19 @@ public final class DocSpaceHttpChecks {
 
         @Override public InputStream getInputStream() {
             check(reply.status < 400, "Use error stream for refused requests");
-            return new ByteArrayInputStream(reply.body.getBytes(StandardCharsets.UTF_8));
+            return new ByteArrayInputStream(reply.body.getBytes(StandardCharsets.UTF_8)) {
+                @Override public int read() {
+                    int value = super.read();
+                    if (value >= 0) reply.bytesRead++;
+                    return value;
+                }
+
+                @Override public int read(byte[] buffer, int offset, int length) {
+                    int count = super.read(buffer, offset, length);
+                    if (count > 0) reply.bytesRead += count;
+                    return count;
+                }
+            };
         }
     }
 
@@ -137,9 +157,9 @@ public final class DocSpaceHttpChecks {
 
     private static String safeReport(String report) {
         String text = report.toLowerCase(Locale.ROOT);
-        check(text.contains("1.8.0") && text.contains("android") && text.contains("wi-fi"), "Missing client details");
+        check(text.contains("1.9.0") && text.contains("android") && text.contains("wi-fi"), "Missing client details");
         for (String secret : new String[]{"demo-only", "temporary-secret", "private-response", "example.test",
-                "privatefolder", "https://", ID, "8f3e5 c363b", "8f3e5c363b"}) {
+                "privatefolder", "https://", "renewed-secret", "portal-secret", ID, "8f3e5 c363b", "8f3e5c363b"}) {
             check(!text.contains(secret), "Report exposed private data");
         }
         return text;
@@ -147,6 +167,11 @@ public final class DocSpaceHttpChecks {
 
     private static String failure(DocSpace client, DocSpaceIssue.Step step, int expected, boolean needsKey,
                                   Request request) {
+        return failure(client, step, expected, needsKey, request, false);
+    }
+
+    private static String failure(DocSpace client, DocSpaceIssue.Step step, int expected, boolean needsKey,
+                                  Request request, boolean retried) {
         try {
             request.run();
         } catch (Exception error) {
@@ -158,8 +183,14 @@ public final class DocSpaceHttpChecks {
             check(!issue.title.isEmpty() && !issue.detail.isEmpty() && !issue.hint.isEmpty(), "Missing explanation");
             String text = (issue.title + " " + issue.detail + " " + issue.hint).toLowerCase(Locale.ROOT);
             check(!text.contains("demo-only") && !text.contains("temporary-secret")
+                    && !text.contains("renewed-secret") && !text.contains("portal-secret")
                     && !text.contains("private-response"), "Unsafe data in error message");
-            String report = safeReport(issue.report("1.8.0", 34, "Wi-Fi"));
+            if (retried) {
+                String detail = issue.detail.toLowerCase(Locale.ROOT);
+                check(detail.contains("повтор") && detail.contains("файл · id 30"),
+                        "Second failure missing retry or file ID in details");
+            }
+            String report = safeReport(issue.report("1.9.0", 37, "Wi-Fi"));
             check(report.contains("http " + expected), "Missing report status");
             if (step == LIST) check(report.contains("id 44"), "Missing target folder ID");
             return text + "\n" + report;
@@ -203,6 +234,103 @@ public final class DocSpaceHttpChecks {
         System.out.println("OK  Android 403 API, HTML, unknown and rate-limited responses");
     }
 
+    private static void link(String url) {
+        get("file/30/presigneduri", "\"" + url + "\"");
+    }
+
+    private static void signedDownloadChecks() throws Exception {
+        DocSpace client = new DocSpace(HOST, "demo-only");
+        CloudStorage.Portal cloud = new CloudStorage.Portal(client, "44");
+        byte[] expected = "DEMO-BYTES".getBytes(StandardCharsets.UTF_8);
+        for (int status : new int[]{401, 403, 410}) {
+            link(SIGNED);
+            expect("GET", SIGNED, status, DENIED);
+            link(REISSUED);
+            expect("GET", REISSUED, 200, "DEMO-BYTES");
+            check(Arrays.equals(cloud.download("30"), expected) && replies.isEmpty(), "Fresh link not used");
+
+            link(SIGNED);
+            expect("GET", SIGNED, status, "private-response");
+            link(REISSUED);
+            expect("GET", REISSUED, status, DENIED);
+            failure(client, DOWNLOAD, status, false, () -> cloud.download("30"), true);
+        }
+
+        // Even a signed target on the portal itself, before or after a redirect, gets no API key.
+        link(SIGNED);
+        expect("GET", SIGNED, 302, "").location = SAME_ORIGIN;
+        expect("GET", SAME_ORIGIN, 403, DENIED);
+        link(SAME_ORIGIN);
+        expect("GET", SAME_ORIGIN, 307, "").location = REISSUED;
+        expect("GET", REISSUED, 200, "DEMO-BYTES");
+        check(Arrays.equals(cloud.download("30"), expected) && replies.isEmpty(), "Redirected retry failed");
+
+        link(SIGNED);
+        for (int i = 0; i < 5; i++) expect("GET", SIGNED, 302, "").location = SIGNED;
+        failure(client, DOWNLOAD, 302, false, () -> cloud.download("30"));
+
+        for (int status : new int[]{401, 403, 404, 410}) {
+            expect("GET", "file/30/presigneduri", status, DENIED);
+            failure(client, LINK, status, status == 401, () -> cloud.download("30"));
+        }
+        link(SIGNED);
+        expect("GET", SIGNED, 403, DENIED);
+        expect("GET", "file/30/presigneduri", 401, DENIED);
+        failure(client, LINK, 401, true, () -> cloud.download("30"));
+
+        for (int status : new int[]{404, 429, 503}) {
+            link(SIGNED);
+            expect("GET", SIGNED, status, DENIED);
+            failure(client, DOWNLOAD, status, false, () -> cloud.download("30"));
+        }
+        for (int status : new int[]{401, 403, 410, 200}) {
+            link(SIGNED);
+            expect("GET", SIGNED, status, HTML);
+            failure(client, DOWNLOAD, status, false, () -> cloud.download("30"));
+        }
+        for (int status : new int[]{401, 403, 410}) {
+            for (int signal = 0; signal < 4; signal++) {
+                link(SIGNED);
+                Reply refusal = expect("GET", SIGNED, status, signal == 3 ? "  <!doctype html>" + SIGNED : DENIED);
+                if (signal == 0) refusal.remaining = "0";
+                if (signal == 1) refusal.retryAfter = "120";
+                if (signal == 2) refusal.mitigation = "challenge";
+                failure(client, DOWNLOAD, status, false, () -> cloud.download("30"));
+            }
+        }
+
+        // Real file handlers can return only the status, with no error body to classify.
+        link(SIGNED);
+        expect("GET", SIGNED, 403, "");
+        link(REISSUED);
+        expect("GET", REISSUED, 200, "DEMO-BYTES");
+        DocSpaceReport renewed = client.checkDownload("44", "30");
+        check(renewed.success && replies.isEmpty(), "A bodyless file refusal did not renew the link");
+        String recovered = safeReport(renewed.report("1.9.0", 37, "Wi-Fi"));
+        check(recovered.contains("id 30") && recovered.contains("id 44") && recovered.contains("http 200"),
+                "Recovery report lost the final status or IDs");
+
+        link(SIGNED);
+        expect("GET", SIGNED, 403, DENIED);
+        link(REISSUED);
+        expect("GET", REISSUED, 403, DENIED);
+        String failed = failure(client, DOWNLOAD, 403, false, () -> client.checkDownload("44", "30"), true);
+        check(failed.contains("id 44"), "Diagnostic lost folder ID");
+
+        // A probe never opens the folder, restores a backup, or reads the whole journal file.
+        link(SIGNED);
+        byte[] large = new byte[256 * 1024];
+        Arrays.fill(large, (byte) 'x');
+        Reply sample = expect("GET", SIGNED, 200, "private-response" + new String(large, StandardCharsets.UTF_8));
+        DocSpaceReport result = client.checkDownload("44", "30");
+        check(result.success && replies.isEmpty() && sample.bytesRead > 0 && sample.bytesRead <= 64 * 1024,
+                "Diagnostic read was empty or unbounded");
+        String report = safeReport(result.report("1.9.0", 37, "Wi-Fi"));
+        check(report.contains("id 44") && report.contains("id 30") && !result.detail.toLowerCase(Locale.ROOT).contains("повтор"),
+                "Diagnostic lost IDs or retained the previous retry");
+        System.out.println("OK  Signed URL renewal, redirects, refusal limits, isolated credentials and bounded file checks");
+    }
+
     public static void main(String[] args) throws Exception {
         URL.setURLStreamHandlerFactory(protocol -> {
             // New Android releases also look up local JAR resources while initializing UUID.
@@ -225,13 +353,13 @@ public final class DocSpaceHttpChecks {
         check(!LABEL.equals(new DocSpace(HOST, "other-demo-key").keyLabel()), "Distinct test keys share a label");
         folders(false);
         check(client.check(PATH) == null && replies.isEmpty(), "Missing folder probe should be read-only");
-        safeReport(client.success(null).report("1.8.0", 34, "Wi-Fi"));
+        safeReport(client.success(null).report("1.9.0", 37, "Wi-Fi"));
         get("44", LISTING);
         check("44".equals(client.check("44")) && replies.isEmpty(), "Direct folder ID must be verified");
         folders(true);
         get("44", LISTING);
         check("44".equals(client.check(PATH)) && replies.isEmpty(), "Existing folder not verified");
-        String success = safeReport(client.success("44").report("1.8.0", 34, "Wi-Fi"));
+        String success = safeReport(client.success("44").report("1.9.0", 37, "Wi-Fi"));
         check(success.contains("id 44") && client.success("44").comparison.contains(LABEL),
                 "Missing folder ID or local key comparison");
         System.out.println("OK  Android portal validation, key labels and read-only checks");
@@ -244,7 +372,7 @@ public final class DocSpaceHttpChecks {
             check(issue.status == 0 && !issue.needsKey(), "Network error mistaken for API response");
             check(!issue.title.equals(previous) && !(issue.title + issue.detail + issue.hint).contains(secret),
                     "Unsafe or indistinct network error");
-            safeReport(issue.report("1.8.0", 34, "Wi-Fi"));
+            safeReport(issue.report("1.9.0", 37, "Wi-Fi"));
             previous = issue.title;
         }
         expect("GET", "@my", 401, HTML);
@@ -276,14 +404,8 @@ public final class DocSpaceHttpChecks {
         CloudStorage.Portal cloud = new CloudStorage.Portal(client, folder);
         get("44", LISTING);
         check("30".equals(cloud.list().get(ID)), "Missing journal entry");
-        expect("GET", "file/30/presigneduri", 401, HTML);
-        failure(client, LINK, 401, true, () -> cloud.download("30"));
-        for (int status : new int[]{401, 403, 404, 200}) {
-            get("file/30/presigneduri", "\"" + SIGNED + "\"");
-            expect("GET", SIGNED, status, HTML);
-            failure(client, DOWNLOAD, status, false, () -> cloud.download("30"));
-        }
-        get("file/30/presigneduri", "\"" + SIGNED + "\"");
+        signedDownloadChecks();
+        link(SIGNED);
         expect("GET", SIGNED, 200, "DEMO-BYTES");
         check(Arrays.equals(cloud.download("30"), "DEMO-BYTES".getBytes(StandardCharsets.UTF_8)), "Bad download");
         System.out.println("OK  Folder creation, journal listing and isolated signed link credentials");

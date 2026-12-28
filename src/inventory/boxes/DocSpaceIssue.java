@@ -27,6 +27,7 @@ final class DocSpaceIssue extends IOException {
     final String title, detail, hint;
 
     final DocSpaceReport info;
+    final String fileId;
 
     private DocSpaceIssue(Step step, int status, String title, String source, String hint) {
         this(step, status, new DocSpaceReport(title,
@@ -34,7 +35,12 @@ final class DocSpaceIssue extends IOException {
     }
 
     private DocSpaceIssue(Step step, int status, DocSpaceReport info) {
+        this(step, status, info, "");
+    }
+
+    private DocSpaceIssue(Step step, int status, DocSpaceReport info, String fileId) {
         super(info.title);
+        this.fileId = fileId;
         this.step = step;
         this.status = status;
         this.info = info;
@@ -68,12 +74,16 @@ final class DocSpaceIssue extends IOException {
                     : "Сравните сеть и VPN на телефонах. Проверьте адрес портала и правила прокси. По странице отказа нельзя определить права ключа.");
         } else if (code == 403 && trace.retrySeconds > 0) {
             issue = new DocSpaceIssue(issue.step, code, "Сервер просит подождать", reply, trace.retryHint());
+        } else if (download && trace.previousStatus > 0 && (code == 403 || code == 401 || code == 410)) {
+            issue = new DocSpaceIssue(issue.step, code, "Сервер отклонил и новую ссылку", reply,
+                    "DocSpace выдал ссылку. Проверьте этот же ID файла на другом телефоне. "
+                    + "Администратор может сверить доступ к файлу и журнал сервера по времени отказа.");
         } else if (code == 403 && !download && !trace.type.equals("JSON")) {
             issue = new DocSpaceIssue(issue.step, code, "Сервер запретил запрос", reply,
                     "Причина отказа не указана. Сравните метку ключа и ID папки. Повторите проверку на обоих телефонах в одной сети.");
         }
         String detail = trace.detail(issue.detail);
-        return new DocSpaceIssue(issue.step, code, new DocSpaceReport(issue.title, detail, issue.hint, comparison, false));
+        return new DocSpaceIssue(issue.step, code, new DocSpaceReport(issue.title, detail, issue.hint, comparison, false), trace.file);
     }
 
     boolean needsKey() {

@@ -53,7 +53,7 @@ final class DocSpace implements DocSpacePath.Folders {
         }
     }
 
-    private String comparison() {
+    String comparison() {
         return portal.getAuthority() + "\nМетка ключа · " + keyLabel();
     }
 
@@ -162,7 +162,41 @@ final class DocSpace implements DocSpacePath.Folders {
 
     interface Reader<T> { T read(InputStream data) throws Exception; }
 
+    DocSpaceReport checkDownload(String folder, String id) throws Exception {
+        trace.reset();
+        trace.folder(folder);
+        download(id, input -> {
+            byte[] sample = new byte[512];
+            int count = input.read(sample);
+            if (count < 1) throw new IllegalArgumentException();
+            trace.detect(new String(sample, 0, count, StandardCharsets.UTF_8));
+            if (trace.type.equals("HTML")) throw new IllegalArgumentException();
+            return true;
+        });
+        return new DocSpaceReport("Файл доступен для скачивания",
+                trace.detail("Ссылка получена · HTTP " + trace.code),
+                "Проверено начало файла. Данные не сохранены. Сравните ID файла на обоих устройствах.",
+                comparison(), true);
+    }
+
     <T> T download(String id, Reader<T> reader) throws Exception {
+        trace.file = DocSpacePath.numericId(id);
+        trace.previousStatus = 0;
+        try {
+            return downloadOnce(id, reader);
+        } catch (CloudStorage.HttpError failure) {
+            // Only a refusal of the signed URL can benefit from renewal. Never replay a reader.
+            int status = failure.status;
+            if (trace.step != Step.DOWNLOAD || trace.code != status ||
+                    (status != 401 && status != 403 && status != 410) ||
+                    trace.limit || trace.challenge || trace.retrySeconds > 0 || trace.type.equals("HTML")
+                    || Thread.currentThread().isInterrupted()) throw failure;
+            trace.previousStatus = status;
+            return downloadOnce(id, reader);
+        }
+    }
+
+    private <T> T downloadOnce(String id, Reader<T> reader) throws Exception {
         begin(Step.LINK);
         HttpURLConnection lookup = connect(portal.resolve("api/2.0/files/file/" + DocSpacePath.numericId(id) + "/presigneduri"), true);
         URI source;
@@ -182,6 +216,8 @@ final class DocSpace implements DocSpacePath.Folders {
             HttpURLConnection download = connect(source, false);
             try {
                 trace.begin(Step.DOWNLOAD);
+                trace.external = !portal.getAuthority().equalsIgnoreCase(source.getAuthority());
+                trace.redirects = attempt;
                 int status = download.getResponseCode();
                 trace.response(download, status);
                 if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
@@ -210,6 +246,10 @@ final class DocSpace implements DocSpacePath.Folders {
     private HttpURLConnection connect(URI url, boolean authenticated) throws IOException {
         HttpURLConnection connection = (HttpURLConnection) url.toURL().openConnection();
         connection.setInstanceFollowRedirects(false);
+        connection.setUseCaches(false);
+        connection.setRequestProperty("User-Agent", "BoxInventory/Android");
+        if (!authenticated || trace.step == Step.LINK)
+            connection.setRequestProperty("Cache-Control", "no-cache, no-store");
         connection.setConnectTimeout(15_000);
         connection.setReadTimeout(35_000);
         if (authenticated) {

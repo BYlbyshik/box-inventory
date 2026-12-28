@@ -1,58 +1,67 @@
 package inventory.boxes;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
-import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
 import android.net.Uri;
+import android.text.format.Formatter;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import java.util.concurrent.TimeUnit;
-
-/** Version checks never run on the inventory worker and never rebuild the current screen. */
+/** Only the update card and the settings badge change during a check or transfer. */
 final class AppUpdates {
+    private static final int INSTALL_ACCESS = 31;
     private static final String VERSION = BuildConfig.VERSION_NAME;
-    private static final long DAY = TimeUnit.DAYS.toMillis(1);
     private final Activity activity;
     private final InventoryViews ui;
-    private final SharedPreferences prefs;
-    private final SharedPreferences.OnSharedPreferenceChangeListener changes = (store, key) -> refresh();
+    private final UpdateSession session;
     private ImageButton gear;
     private View dot;
     private TextView status;
-    private Button download, check, report;
-    private static boolean checking; // Accessed only on the main thread, including after a theme change.
+    private Button update, check, report;
+    private ProgressBar bar;
+    private boolean returning;
 
     AppUpdates(Activity activity, InventoryViews ui) {
         this.activity = activity;
         this.ui = ui;
-        prefs = activity.getSharedPreferences("app-updates", Context.MODE_PRIVATE);
+        session = UpdateSession.get(activity);
     }
 
     void resume() {
-        prefs.registerOnSharedPreferenceChangeListener(changes);
-        refresh();
-        long age = System.currentTimeMillis() - prefs.getLong("attempt", 0);
-        if (prefs.getBoolean("auto", true) && (age < 0 || age >= DAY)) check();
+        session.resume(this);
+        if (!returning) return;
+        returning = false;
+        if (status == null || !session.available()) return;
+        if (ApkUpdate.canInstall(activity)) session.start(false); // Verify again after returning from Settings.
+        else session.installError("Установка не разрешена. Нажмите «Установить», чтобы открыть настройки Android.");
     }
 
-    void pause() { prefs.unregisterOnSharedPreferenceChangeListener(changes); }
+    void pause() { session.pause(this); }
+
+    boolean onResult(int request) {
+        if (request != INSTALL_ACCESS) return false;
+        returning = true;
+        return true;
+    }
 
     void clearViews() {
         gear = null;
         dot = null;
         status = null;
-        download = check = report = null;
+        bar = null;
+        update = check = report = null;
     }
 
     FrameLayout settingsButton(Runnable open) {
@@ -68,6 +77,18 @@ final class AppUpdates {
         return frame;
     }
 
+    private Switch option(LinearLayout card, String label, boolean enabled) {
+        Switch toggle = new Switch(activity);
+        toggle.setText(label);
+        toggle.setTextColor(ui.ink);
+        toggle.setTextSize(16);
+        toggle.setMinHeight(ui.dp(44));
+        toggle.setSwitchPadding(ui.dp(10));
+        toggle.setChecked(enabled);
+        ui.add(card, toggle, 0);
+        return toggle;
+    }
+
     void addTo(LinearLayout body) {
         LinearLayout heading = ui.row();
         ui.equal(heading, ui.text("Обновления", 19, ui.ink, true), 0);
@@ -77,84 +98,109 @@ final class AppUpdates {
         LinearLayout card = ui.column();
         ui.pad(card, 15, 13);
         card.setBackground(ui.shape(ui.surface, 18));
-        Switch automatic = new Switch(activity);
-        automatic.setText("Автопроверка на GitHub");
-        automatic.setTextColor(ui.ink);
-        automatic.setTextSize(16);
-        automatic.setMinHeight(ui.dp(48));
-        automatic.setSwitchPadding(ui.dp(10));
-        automatic.setChecked(prefs.getBoolean("auto", true));
-        automatic.setOnCheckedChangeListener((view, enabled) -> prefs.edit().putBoolean("auto", enabled).apply());
-        ui.add(card, automatic, 0);
+        Switch automatic = option(card, "Автопроверка на GitHub", session.autoCheck());
         ui.add(card, ui.text("При запуске, не чаще раза в сутки", 14, ui.muted, false), 0);
+        Switch wifi = option(card, "Загружать по Wi-Fi", session.wifi());
+        TextView wifiInfo = ui.text("В безлимитной сети. Установку подтвердите вы.", 14, ui.muted, false);
+        ui.add(card, wifiInfo, 0);
+        wifi.setVisibility(automatic.isChecked() ? View.VISIBLE : View.GONE);
+        wifiInfo.setVisibility(wifi.getVisibility());
+        automatic.setOnCheckedChangeListener((view, enabled) -> {
+            wifi.setVisibility(enabled ? View.VISIBLE : View.GONE);
+            wifiInfo.setVisibility(wifi.getVisibility());
+            session.preferences(enabled, wifi.isChecked());
+        });
+        wifi.setOnCheckedChangeListener((view, enabled) -> session.preferences(automatic.isChecked(), enabled));
 
         status = ui.text("", 15, ui.muted, true);
         status.setGravity(Gravity.CENTER_VERTICAL);
         status.setMinLines(2);
         ui.add(card, status, 9);
-        download = ui.action("Скачать APK с GitHub", R.drawable.ic_download, true, this::download);
-        ui.add(card, download, 6);
-        check = ui.button("Проверить обновления", false, this::check);
+        bar = new ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setProgressTintList(ColorStateList.valueOf(ui.accent));
+        bar.setProgressBackgroundTintList(ColorStateList.valueOf(ui.soft));
+        bar.setMax(100);
+        ui.add(card, bar, 0);
+        update = ui.button("Обновить", true, () -> {
+            if (session.loading) session.cancel();
+            else session.start(false);
+        });
+        ui.add(card, update, 6);
+        check = ui.button("Проверить обновления", false, session::check);
         ui.add(card, check, 7);
         report = ui.action("Скопировать отчёт", R.drawable.ic_copy, false, this::copyReport);
         ui.add(card, report, 7);
-        Button history = ui.button("История версий ↗", false, () -> open(GitHubRelease.RELEASES));
+        Button history = ui.button("История версий ↗", false, this::history);
         history.setBackground(ui.touch(0, 12, 0));
         ui.add(card, history, 3);
         ui.add(body, card, 10);
         refresh();
     }
 
-    private void refresh() {
-        String latest = prefs.getString("latest", "");
-        boolean available = GitHubRelease.newer(latest, VERSION);
+    void refresh() {
+        boolean available = session.available();
         if (gear != null) {
             dot.setVisibility(available ? View.VISIBLE : View.INVISIBLE);
-            String label = available ? "Настройки. Доступна версия " + latest : "Настройки";
+            String label = available ? "Настройки. Доступна версия " + session.latest.version : "Настройки";
             gear.setContentDescription(label);
             gear.setTooltipText(label);
         }
         if (status == null) return;
-        String error = prefs.getString("issue", "");
-        report.setVisibility(checking || error.isEmpty() ? View.GONE : View.VISIBLE);
-        String message = latest.isEmpty() ? "Проверьте наличие новой версии" : "Установлена актуальная версия";
+        boolean checking = session.checking;
+        boolean loading = session.loading;
+        boolean ready = !loading && session.ready();
+        String error = session.issue;
+        String message = session.latest == null ? "Проверьте наличие новой версии" : "Установлена актуальная версия";
         if (!error.isEmpty()) message = error;
-        if (available) message = "Доступна версия " + latest + (error.isEmpty() ? "" : "\n" + error);
-        status.setText(checking ? "Проверяем GitHub…" : message);
+        if (available) {
+            message = (ready ? "Готова к установке " : "Доступна версия ") + session.latest.version
+                    + "  ·  " + Formatter.formatShortFileSize(activity, session.latest.size);
+            if (!error.isEmpty()) message += "\n" + error;
+        }
+        if (checking) message = "Проверяем GitHub…";
+        if (loading) message = session.cancelling ? "Отменяем загрузку…"
+                : session.progress >= 100 ? "Проверяем файл и подпись…"
+                : "Загружаем " + session.latest.version + "   ·   " + session.progress + "%";
+        status.setText(message);
         status.setTextColor(available && !checking ? ui.accent : ui.muted);
-        download.setVisibility(available ? View.VISIBLE : View.GONE);
-        download.setEnabled(!checking);
-        check.setEnabled(!checking);
+        bar.setVisibility(loading ? View.VISIBLE : View.GONE);
+        if (loading) bar.setProgress(session.progress);
+        update.setVisibility(available ? View.VISIBLE : View.GONE);
+        update.setText(loading ? "Отменить загрузку" : ready ? "Установить" : "Обновить");
+        update.setEnabled(!checking && !session.cancelling);
+        check.setEnabled(!checking && !loading);
         check.setText(checking ? "Проверяем…" : "Проверить обновления");
+        report.setVisibility(checking || loading || error.isEmpty() ? View.GONE : View.VISIBLE);
     }
 
-    private void check() {
-        if (checking) return;
-        checking = true;
-        prefs.edit().putLong("attempt", System.currentTimeMillis()).apply();
-        refresh();
-        new Thread(() -> {
-            SharedPreferences.Editor result = prefs.edit();
-            try {
-                result.putString("latest", GitHubRelease.fetch()).remove("issue");
-            } catch (GitHubRelease.Unavailable error) {
-                result.putString("issue", error.getMessage());
-            } catch (Exception error) {
-                result.putString("issue", "Не удалось проверить GitHub. Проверьте сеть и повторите.");
-            }
-            activity.runOnUiThread(() -> {
-                checking = false;
-                // Notify the visible settings screen even when the version did not change.
-                result.putLong("completed", System.currentTimeMillis()).apply();
-            });
-        }, "GitHub release check").start();
+    void install(GitHubRelease.Asset release) {
+        if (status == null || activity.isFinishing() || activity.isDestroyed() || session.latest != release) return;
+        if (!ApkUpdate.canInstall(activity)) {
+            new AlertDialog.Builder(activity)
+                    .setTitle("Разрешите установку обновлений")
+                    .setMessage("В настройках Android разрешите установку из «Коробок» и вернитесь в приложение. "
+                            + "Android попросит подтвердить обновление до версии " + release.version + ".")
+                    .setNegativeButton("Позже", null)
+                    .setPositiveButton("Открыть настройки", (dialog, button) -> {
+                        try {
+                            activity.startActivityForResult(ApkUpdate.permission(activity), INSTALL_ACCESS);
+                        } catch (RuntimeException unavailable) {
+                            session.installError("Откройте настройки Android и разрешите установку из «Коробок».");
+                        }
+                    }).show();
+            return;
+        }
+        try {
+            activity.startActivity(ApkUpdate.install(activity, release));
+        } catch (RuntimeException unavailable) {
+            session.installError("Не удалось открыть установщик Android. Проверьте разрешение на установку приложений.");
+        }
     }
 
     private void copyReport() {
-        String issue = prefs.getString("issue", "");
-        if (issue.isEmpty() || checking) return;
-        String time = java.text.DateFormat.getDateTimeInstance().format(new java.util.Date(prefs.getLong("completed", 0)));
-        String text = "Коробки · Android " + VERSION + "\nПроверка обновлений GitHub · " + time + "\n" + issue;
+        if (session.issue.isEmpty() || session.checking || session.loading) return;
+        String time = java.text.DateFormat.getDateTimeInstance().format(new java.util.Date(session.completed));
+        String text = "Коробки · Android " + VERSION + "\n" + session.stage + " · GitHub · " + time + "\n" + session.issue;
         try {
             activity.getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("Обновления GitHub", text));
             Toast.makeText(activity, "Отчёт скопирован", Toast.LENGTH_SHORT).show();
@@ -163,16 +209,12 @@ final class AppUpdates {
         }
     }
 
-    private void download() {
-        String latest = prefs.getString("latest", "");
-        if (GitHubRelease.newer(latest, VERSION)) open(GitHubRelease.download(latest));
-    }
-
-    private void open(String address) {
+    private void history() {
         try {
-            activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(address)).addCategory(Intent.CATEGORY_BROWSABLE));
+            activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(GitHubRelease.RELEASES))
+                    .addCategory(Intent.CATEGORY_BROWSABLE));
         } catch (RuntimeException error) {
-            Toast.makeText(activity, "Не удалось открыть ссылку GitHub в браузере.", Toast.LENGTH_LONG).show();
+            Toast.makeText(activity, "Не удалось открыть историю версий.", Toast.LENGTH_LONG).show();
         }
     }
 }

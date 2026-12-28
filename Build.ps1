@@ -61,6 +61,9 @@ try {
     if ($LASTEXITCODE -or !($permissions -match 'android\.permission\.ACCESS_NETWORK_STATE\b')) {
         throw 'Missing ACCESS_NETWORK_STATE in the packaged manifest. Cloud sync would fail on Android 14+.'
     }
+    if (!($permissions -match 'android\.permission\.REQUEST_INSTALL_PACKAGES\b')) {
+        throw 'Missing REQUEST_INSTALL_PACKAGES in the APK. In-app updates require this permission.'
+    }
     $target = [IO.Path]::GetFullPath($Output, (Get-Location).Path)
     New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($target)) | Out-Null
     Copy-Item -LiteralPath $apk -Destination $target -Force

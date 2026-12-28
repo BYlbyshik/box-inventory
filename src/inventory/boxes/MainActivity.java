@@ -1032,19 +1032,54 @@ public final class MainActivity extends Activity {
     private void diagnoseDocSpace() {
         DocSpaceIssue latest = sync.portalIssue();
         if (latest != null) {
-            docResult(latest.info, "Последний сбой синхронизации · " + latest.info.time, "Закрыть", null,
-                    "Проверить чтение", this::checkSavedFolder);
+            String context = "Последний сбой синхронизации · " + latest.info.time;
+            if (!latest.fileId.isEmpty()) {
+                docResult(latest.info, context, "Чтение папки", this::checkSavedFolder,
+                        "Проверить файл", () -> selectCheckFile(latest.fileId));
+            } else docResult(latest.info, context, "Закрыть", null, "Проверить чтение", this::checkSavedFolder);
         } else checkSavedFolder();
     }
 
     private void checkSavedFolder() {
         work(null, "Проверяем чтение папки…", sync::checkSavedFolder,
-                report -> docResult(report, "", null, null, "Готово", null),
+                report -> docResult(report, "", "Готово", null, "Проверить файл", () -> selectCheckFile("")),
                 error -> {
                     if (error instanceof DocSpaceIssue)
                         syncFailure((DocSpaceIssue) error, this::checkSavedFolder, false);
                     else notice("Не удалось проверить сохранённую папку.");
                 });
+    }
+
+    private void selectCheckFile(String selected) {
+        LinearLayout form = ui.column();
+        ui.pad(form, 20, 20);
+        ui.add(form, ui.text("Проверить файл", 22, ui.ink, true), 0);
+        ui.add(form, ui.text("Введите ID файла из отчёта второго телефона или оставьте поле пустым. "
+                + "Тогда проверим файл базы с наибольшим ID в этой папке.", 15, ui.muted, false), 12);
+        EditText file = ui.field("ID файла", selected, 10);
+        file.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        ui.add(form, file, 14);
+        ui.add(form, ui.text("Загрузим только начало файла. Данные и настройки не изменятся.",
+                14, ui.muted, false), 8);
+        LinearLayout actions = ui.row();
+        ui.add(form, actions, 16);
+        Dialog dialog = docWindow(form, "Проверить файл");
+        ui.equal(actions, ui.button("Отмена", false, dialog::dismiss), 0);
+        ui.equal(actions, ui.button("Проверить", true, () -> {
+            String id = value(file);
+            try { if (!id.isEmpty()) DocSpacePath.numericId(id); }
+            catch (IllegalArgumentException invalid) { file.setError(invalid.getMessage()); return; }
+            dialog.dismiss();
+            work(null, "Проверяем скачивание…", () -> sync.checkSaved(id),
+                    result -> docResult(result, "", "Другой ID", () -> selectCheckFile(""), "Готово", null),
+                    error -> {
+                        if (error instanceof DocSpaceIssue) {
+                            DocSpaceIssue issue = (DocSpaceIssue) error;
+                            docResult(issue.info, "Проверка скачивания", "Закрыть", null, "Изменить ID",
+                                    () -> selectCheckFile(issue.fileId.isEmpty() ? id : issue.fileId));
+                        } else notice("Не удалось проверить скачивание.");
+                    });
+        }), 8);
     }
 
     private String currentNetwork() {
@@ -1392,6 +1427,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (updates.onResult(request)) return;
         if (request == CAPTURE) {
             if (captureName == null) return;
             File captured = new File(getCacheDir(), captureName);

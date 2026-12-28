@@ -15,6 +15,9 @@ final class DocSpaceTrace {
     String type = "";
     String folder = "";
     String passed = "";
+    String file = "";
+    int previousStatus, redirects;
+    boolean external;
     boolean limit, challenge;
     int retrySeconds;
 
@@ -25,6 +28,12 @@ final class DocSpaceTrace {
 
     void begin(Step next) {
         step = next;
+        if (next != Step.LINK && next != Step.DOWNLOAD) {
+            file = "";
+            previousStatus = 0;
+        }
+        redirects = 0;
+        external = false;
         code = retrySeconds = 0;
         type = "";
         limit = challenge = false;
@@ -41,13 +50,13 @@ final class DocSpaceTrace {
             else if (mime.equals("application/json") || mime.equals("text/json") || mime.endsWith("+json")) type = "JSON";
             else if (mime.equals("text/plain")) type = "Текст";
         }
-        if (code != 403 && code != 429) return;
+        if (code != 403 && code != 429 && code != 401 && code != 410) return;
         limit = code == 429 || "0".equals(request.getHeaderField("X-RateLimit-Remaining"))
                 || "0".equals(request.getHeaderField("RateLimit-Remaining"));
         challenge = "challenge".equalsIgnoreCase(request.getHeaderField("cf-mitigated"));
         retrySeconds = retryDelay(request.getHeaderField("Retry-After"), java.time.Instant.now().getEpochSecond());
         // Some proxies omit or mislabel the content type. Sample at most 2 KiB and discard it.
-        if (status == 403 && !challenge && !limit) {
+        if (status != 429 && !challenge && !limit) {
             try (InputStream stream = request.getErrorStream()) {
                 if (stream != null) {
                     byte[] sample = new byte[2048];
@@ -86,6 +95,12 @@ final class DocSpaceTrace {
             text.append(step == Step.CREATE || step == Step.SEARCH ? "\nРодительская папка" : "\nПапка");
             text.append(" · ID ").append(folder);
         }
+        if (!file.isEmpty()) text.append("\nФайл · ID ").append(file);
+        if (step == Step.DOWNLOAD) {
+            text.append(external ? "\nДругой сервер" : "\nСервер портала");
+            if (redirects > 0) text.append(" · Переходов ").append(redirects);
+        }
+        if (previousStatus > 0) text.append("\nПовтор после HTTP ").append(previousStatus);
         if (!passed.isEmpty()) text.append("\nУспешно · ").append(passed);
         return text.toString();
     }

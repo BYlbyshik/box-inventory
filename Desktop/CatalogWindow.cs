@@ -494,8 +494,9 @@ internal sealed class CatalogWindow : Form
 
     private void ShowUpdateHint()
     {
+        if (_updates.Updating) return;
         string hint = _updates.Available is { } version
-            ? $"Доступна версия {version}. Откройте настройки, чтобы скачать обновление."
+            ? $"Доступна версия {version}. Откройте настройки, чтобы обновить приложение."
             : $"Настройки  ·  Версия {AppUpdates.Installed}";
         _settings.Chosen = _updates.Available != null;
         _settings.AccessibleDescription = hint;
@@ -505,19 +506,14 @@ internal sealed class CatalogWindow : Form
     private void ChangeSettings()
     {
         using var settings = new AppearanceDialog(_mode, _updates, _stop.Token);
-        if (settings.ShowDialog(this) != DialogResult.OK) return;
-        _mode = settings.SelectedMode;
+        settings.ShowDialog(this);
+        if (settings.Restarting)
+        {
+            Application.Exit();
+            return;
+        }
+        _mode = settings.SavedMode;
         ApplyTheme();
-        try
-        {
-            _updates.SetAutomatic(settings.AutomaticUpdates);
-            ThemeSettings.Save(_mode);
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-            MessageBox.Show(this, "Не удалось сохранить настройки. Проверьте права на запись в профиле Windows.",
-                "Настройки", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        }
     }
 
     private void ApplyTheme(bool force = false)

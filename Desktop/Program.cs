@@ -6,6 +6,7 @@ internal static class Program
     private static void Main()
     {
         ApplicationConfiguration.Initialize();
-        Application.Run(new CatalogWindow());
+        using var window = new CatalogWindow();
+        if (WindowsInstaller.CompleteRestart()) Application.Run(window);
     }
 }

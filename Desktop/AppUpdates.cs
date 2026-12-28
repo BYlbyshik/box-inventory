@@ -26,6 +26,19 @@ internal sealed class AppUpdates
     internal string? Error { get; private set; }
     internal event Action? Changed;
 
+    private CancellationTokenSource? _download;
+    private DateTimeOffset? _updateAttempt;
+    internal bool Updating => _download != null;
+    internal bool Installing { get; private set; }
+    internal bool ManualDownload { get; private set; }
+    internal int Percent { get; private set; }
+    internal string ProgressText { get; private set; } = "";
+
+    internal void CancelUpdate()
+    {
+        if (!Installing) _download?.Cancel();
+    }
+
     internal AppUpdates(string? path = null, HttpClient? client = null)
     {
         _path = path ?? Path.Combine(Catalog.AppData, "updates.json");
@@ -42,18 +55,24 @@ internal sealed class AppUpdates
     internal static string DownloadUrl(Version version) =>
         $"{ReleasesUrl}/download/v{version}/{Asset}";
 
-    internal static Version? ReadRelease(JsonElement release, Version current)
+    internal static Version? ReadRelease(JsonElement release, Version current) =>
+        ReadPackage(release, current)?.Version;
+
+    internal static WindowsPackage? ReadPackage(JsonElement release, Version current)
     {
         if (release.GetProperty("draft").GetBoolean() || release.GetProperty("prerelease").GetBoolean()) return null;
         var version = ParseTag(release.GetProperty("tag_name").GetString()) ?? throw new InvalidDataException();
         if (version <= current) return null;
         foreach (var asset in release.GetProperty("assets").EnumerateArray())
         {
-            if (asset.GetProperty("name").GetString() == Asset &&
-                asset.GetProperty("state").GetString() == "uploaded" &&
-                asset.GetProperty("size").GetInt64() > 0 &&
-                asset.GetProperty("browser_download_url").GetString() == DownloadUrl(version))
-                return version;
+            if (asset.GetProperty("name").GetString() != Asset) continue;
+            long size = asset.GetProperty("size").GetInt64();
+            if (size is <= 0 or > 256 * 1024 * 1024 || asset.GetProperty("state").GetString() != "uploaded"
+                || asset.GetProperty("browser_download_url").GetString() != DownloadUrl(version)
+                || !asset.TryGetProperty("digest", out var field) || field.GetString() is not { Length: 71 } digest
+                || !digest.StartsWith("sha256:", StringComparison.Ordinal) || !digest[7..].All(Uri.IsHexDigit))
+                throw new InvalidDataException();
+            return new WindowsPackage(version, size, Convert.FromHexString(digest[7..]));
         }
         throw new InvalidDataException();
     }
@@ -61,8 +80,10 @@ internal sealed class AppUpdates
     internal void SetAutomatic(bool value)
     {
         if (value == Automatic) return;
+        var previous = _prefs;
         _prefs = _prefs with { Automatic = value };
-        Save();
+        try { Save(); }
+        catch { _prefs = previous; throw; }
     }
 
     private void Save()
@@ -126,7 +147,113 @@ internal sealed class AppUpdates
     }
 
     internal string? Report => Error == null ? null :
-        $"Коробки · Windows {Installed}\nПроверка обновлений GitHub · {_prefs.Attempt?.LocalDateTime:dd.MM.yyyy HH:mm:ss}\n{Error}";
+        $"Коробки · Windows {Installed}\n{(_updateAttempt == null ? "Проверка обновлений" : "Установка обновления")} GitHub · "
+        + $"{(_updateAttempt ?? _prefs.Attempt)?.LocalDateTime:dd.MM.yyyy HH:mm:ss}\n{Error}";
+
+    // Always resolve the latest stable package again before installation. Only the tag is cached.
+    private async Task<WindowsPackage?> QueryAsync(CancellationToken stop)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"https://api.github.com/repos/{Repository}/releases/latest");
+        request.Headers.UserAgent.ParseAdd("BoxInventory-Windows");
+        request.Headers.Accept.ParseAdd("application/vnd.github+json");
+        using var response = await _client.SendAsync(request, stop);
+        byte[] body = await response.Content.ReadAsByteArrayAsync(stop);
+        Error = ResponseIssue(response, body);
+        if (Error != null) return null;
+        using var json = JsonDocument.Parse(body);
+        var package = ReadPackage(json.RootElement, Installed);
+        Available = package?.Version;
+        _prefs = _prefs with { Checked = DateTimeOffset.UtcNow, PendingTag = Available == null ? null : $"v{Available}" };
+        return package;
+    }
+
+    private void SaveAttempt(DateTimeOffset now)
+    {
+        _prefs = _prefs with { Attempt = now };
+        try { Save(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+
+    internal async Task<bool> UpdateAsync(CancellationToken stop, string? folder = null)
+    {
+        if (Busy || stop.IsCancellationRequested || Available is not { } expected) return false;
+        using var stopDownload = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        _download = stopDownload;
+        _updateAttempt = DateTimeOffset.UtcNow;
+        Busy = true;
+        ManualDownload = false;
+        Error = null;
+        Percent = 0;
+        ProgressText = "Проверяем выпуск на GitHub…";
+        Changed?.Invoke();
+        try
+        {
+            var package = await QueryAsync(stopDownload.Token);
+            if (package == null) return false;
+            if (package.Version != expected)
+            {
+                Error = "Выпуск изменился. Подтвердите установку новой версии.";
+                return false;
+            }
+            string destination = folder == null ? WindowsInstaller.CurrentFile() : Path.Combine(folder, Asset);
+            if (folder != null && File.Exists(destination))
+                throw new UnauthorizedAccessException();
+            double megabytes = package.Size / (1024d * 1024);
+            void Progress(int value)
+            {
+                Percent = value;
+                ProgressText = value == 100 ? "Проверяем файл…" :
+                    $"Загрузка · {value} % · {megabytes * value / 100:0.#} из {megabytes:0.#} МБ";
+                Changed?.Invoke();
+            }
+            void Install()
+            {
+                // Another open instance may have been updated while the download was in flight.
+                if (folder == null && WindowsInstaller.CurrentFile() != destination)
+                    throw new UnauthorizedAccessException();
+                Installing = true;
+                ProgressText = "Перезапускаем «Коробки»…";
+                Changed?.Invoke();
+            }
+            await WindowsInstaller.ApplyAsync(_client, package, destination, folder == null, Progress,
+                Install, WindowsInstaller.RestartAsync, stopDownload.Token);
+            return true;
+        }
+        catch (OperationCanceledException) when (stopDownload.IsCancellationRequested) { }
+        catch (OperationCanceledException) { Error = "Загрузка прервалась. Проверьте сеть и повторите."; }
+        catch (HttpRequestException e)
+        {
+            Error = e.StatusCode is { } code ? $"GitHub ответил HTTP {(int)code}. Повторите загрузку позже."
+                : "Не удалось загрузить обновление. Проверьте сеть и повторите.";
+        }
+        catch (UpdateFailure e) { Error = e.Message; }
+        catch (UnauthorizedAccessException)
+        {
+            ManualDownload = true;
+            Error = "Файл занят или запись запрещена. Выберите другую папку. Старая копия останется на месте.";
+        }
+        catch (IOException)
+        {
+            ManualDownload = true;
+            Error = "Проверьте свободное место или выберите другую папку. Старая копия останется на месте.";
+        }
+        catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException
+            or InvalidDataException or FormatException or ArgumentException or NotSupportedException)
+        {
+            Error = "Не удалось подтвердить выпуск для Windows. Проверьте обновления ещё раз.";
+        }
+        finally
+        {
+            _download = null;
+            Busy = Installing = false;
+            if (!stop.IsCancellationRequested)
+            {
+                SaveAttempt(_updateAttempt.Value);
+                Changed?.Invoke();
+            }
+        }
+        return false;
+    }
 
     // The form and the settings dialog share one in-flight request on the UI context.
     internal async Task CheckAsync(bool manual, CancellationToken stop)
@@ -135,20 +262,13 @@ internal sealed class AppUpdates
         if (Busy || stop.IsCancellationRequested) return;
         if (!manual && (!Automatic || (_prefs.Attempt is { } last && now >= last && now - last < TimeSpan.FromDays(1)))) return;
         Busy = true;
+        ManualDownload = false;
+        _updateAttempt = null;
         Error = null;
         Changed?.Invoke();
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, $"https://api.github.com/repos/{Repository}/releases/latest");
-            request.Headers.UserAgent.ParseAdd("BoxInventory-Windows");
-            request.Headers.Accept.ParseAdd("application/vnd.github+json");
-            using var response = await _client.SendAsync(request, stop);
-            byte[] body = await response.Content.ReadAsByteArrayAsync(stop);
-            Error = ResponseIssue(response, body);
-            if (Error != null) return;
-            using var json = JsonDocument.Parse(body);
-            Available = ReadRelease(json.RootElement, Installed);
-            _prefs = _prefs with { Checked = now, PendingTag = Available == null ? null : $"v{Available}" };
+            await QueryAsync(stop);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
         catch (OperationCanceledException) { Error = "GitHub не ответил вовремя. Повторите проверку позже."; }
@@ -167,9 +287,7 @@ internal sealed class AppUpdates
             Busy = false;
             if (!stop.IsCancellationRequested)
             {
-                _prefs = _prefs with { Attempt = now };
-                try { Save(); }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                SaveAttempt(now);
                 Changed?.Invoke();
             }
         }

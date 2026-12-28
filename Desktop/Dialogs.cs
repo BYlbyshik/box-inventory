@@ -46,18 +46,25 @@ internal sealed class AppearanceDialog : ThemedDialog
     internal ThemeMode SelectedMode { get; private set; }
 
     private readonly CheckBox _automatic = new() { Text = "Проверять раз в сутки", Dock = DockStyle.Fill, Margin = Padding.Empty };
+    private readonly Label _versions = CatalogWindow.Caption("", AppFonts.Small, Tone.Accent);
     private readonly Label _updateNote = CatalogWindow.Caption("", AppFonts.Small, Tone.Muted);
     private readonly DeskButton _check = new("Проверить", Glyph.Refresh, compact: true);
-    private readonly DeskButton _download = new("Скачать EXE", compact: true, primary: true);
+    private readonly DeskButton _download = new("Обновить", compact: true, primary: true);
+    private readonly DownloadTrack _progress = new() { Visible = false };
+    private readonly DeskButton _save = new("Сохранить", primary: true);
+    private readonly DeskButton _cancel = new("Отмена") { DialogResult = DialogResult.Cancel };
     private readonly DeskButton _copyIssue = new("Отчёт", Glyph.Copy, compact: true)
         { AccessibleName = "Скопировать отчёт о проверке обновлений", Visible = false };
     private readonly AppUpdates _updates;
-    internal bool AutomaticUpdates => _automatic.Checked;
+    internal bool Restarting { get; private set; }
+    internal ThemeMode SavedMode { get; private set; }
+    private bool ChangedSettings => SelectedMode != SavedMode || _automatic.Checked != _updates.Automatic;
 
     internal AppearanceDialog(ThemeMode mode, AppUpdates updates, CancellationToken stop)
-        : base("Настройки", new Size(525, 568), Palette.Resolve(mode))
+        : base("Настройки", new Size(550, 574), Palette.Resolve(mode))
     {
         _updates = updates;
+        SavedMode = mode;
         var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Padding = new Padding(17) };
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 41));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
@@ -116,41 +123,45 @@ internal sealed class AppearanceDialog : ThemedDialog
         guide.Controls.Add(shortcuts);
         root.Controls.Add(guide, 0, 3);
         var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, 10, 0, 0) };
-        var save = new DeskButton("Сохранить", primary: true) { DialogResult = DialogResult.OK };
-        var cancel = new DeskButton("Отмена") { DialogResult = DialogResult.Cancel };
-        actions.Controls.Add(save);
-        actions.Controls.Add(cancel);
+        _save.Click += (_, _) => { if (SaveSettings()) DialogResult = DialogResult.OK; };
+        actions.Controls.Add(_save);
+        actions.Controls.Add(_cancel);
         root.Controls.Add(actions, 0, 4);
-        AcceptButton = save;
-        CancelButton = cancel;
+        AcceptButton = _save;
+        CancelButton = _cancel;
+        _automatic.CheckedChanged += (_, _) => UpdateState();
+        FormClosing += (_, e) =>
+        {
+            if (!_updates.Updating || Restarting || e.CloseReason != CloseReason.UserClosing) return;
+            e.Cancel = true;
+            if (!_updates.Installing) _updates.CancelUpdate();
+        };
         SelectMode(mode);
     }
 
     private Control UpdateCard(CancellationToken stop)
     {
         var card = new SurfacePanel { Padding = new Padding(13, 9, 13, 11), Margin = new Padding(0, 10, 0, 0) };
-        var grid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, RowCount = 3 };
-        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int i = 0; i < 3; i++) grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        var grid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
         grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
         grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-        var title = CatalogWindow.Caption("Обновления с GitHub", AppFonts.Strong);
-        grid.Controls.Add(title, 0, 0);
-        grid.SetColumnSpan(title, 2);
-        var installed = CatalogWindow.Caption($"Установлена {AppUpdates.Installed}", AppFonts.Small, Tone.Accent);
-        installed.TextAlign = ContentAlignment.MiddleRight;
-        installed.AutoSize = true;
-        grid.Controls.Add(installed, 2, 0);
-        grid.SetColumnSpan(installed, 2);
+        var heading = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
+        heading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        heading.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        heading.Controls.Add(CatalogWindow.Caption("Обновления с GitHub", AppFonts.Strong), 0, 0);
+        _versions.TextAlign = ContentAlignment.MiddleRight;
+        _versions.AutoSize = true;
+        heading.Controls.Add(_versions, 1, 0);
+        grid.Controls.Add(heading, 0, 0);
         grid.Controls.Add(_updateNote, 0, 1);
-        grid.SetColumnSpan(_updateNote, 4);
         _automatic.Checked = _updates.Automatic;
         _automatic.AccessibleDescription = "Проверять обновления при запуске не чаще одного раза в сутки.";
-        grid.Controls.Add(_automatic, 0, 2);
-        grid.Controls.Add(_copyIssue, 1, 2);
-        grid.Controls.Add(_check, 2, 2);
-        grid.Controls.Add(_download, 3, 2);
+        var status = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+        var buttons = new FlowLayoutPanel { Dock = DockStyle.Right, AutoSize = true, WrapContents = false, Margin = Padding.Empty };
+        buttons.Controls.AddRange([_copyIssue, _check, _download]);
+        status.Controls.AddRange([_automatic, _progress, buttons]);
+        grid.Controls.Add(status, 0, 2);
         _copyIssue.Click += (_, _) =>
         {
             if (_updates.Report is not { } report) return;
@@ -164,42 +175,143 @@ internal sealed class AppearanceDialog : ThemedDialog
                 MessageBox.Show(this, "Буфер обмена занят. Повторите копирование.", "Обновления с GitHub");
             }
         };
-        _check.Click += async (_, _) => await _updates.CheckAsync(manual: true, stop);
-        _download.Click += (_, _) =>
+        _check.Click += async (_, _) =>
         {
-            if (_updates.Busy || (_updates.Error == null && _updates.Available == null)) return;
-            string url = _updates.Error == null ? AppUpdates.DownloadUrl(_updates.Available!) : AppUpdates.ReleasesUrl;
-            try
-            {
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url)
-                    { UseShellExecute = true })?.Dispose();
-            }
-            catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException)
-            {
-                _updateNote.Text = "Не удалось открыть ссылку. Проверьте браузер по умолчанию.";
-            }
+            if (_updates.Updating) _updates.CancelUpdate();
+            else await _updates.CheckAsync(manual: true, stop);
         };
+        _download.Click += async (_, _) => await InstallOrShowReleases(stop);
         card.Controls.Add(grid);
         return card;
     }
 
+    private bool SaveSettings()
+    {
+        if (!ChangedSettings) return true;
+        try
+        {
+            _updates.SetAutomatic(_automatic.Checked);
+            if (SavedMode != SelectedMode) ThemeSettings.Save(SelectedMode);
+            SavedMode = SelectedMode;
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            MessageBox.Show(this, "Не удалось сохранить настройки. Проверьте права на запись в профиле Windows.",
+                "Настройки", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return false;
+        }
+    }
+
+    private async Task InstallOrShowReleases(CancellationToken stop)
+    {
+        if (_updates.Busy || stop.IsCancellationRequested) return;
+        if (_updates.Available == null)
+        {
+            if (_updates.Error == null) return;
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(AppUpdates.ReleasesUrl)
+                    { UseShellExecute = true })?.Dispose();
+            }
+            catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException)
+            {
+                _updateNote.Text = "Не удалось открыть список версий. Проверьте браузер по умолчанию.";
+            }
+            return;
+        }
+
+        string? folder = null;
+        if (_updates.ManualDownload)
+        {
+            using var select = new FolderBrowserDialog
+            {
+                UseDescriptionForTitle = true,
+                Description = "Выберите папку для новой версии. «Коробки» сохранят настройки и перезапустятся."
+            };
+            if (select.ShowDialog(this) != DialogResult.OK) return;
+            folder = select.SelectedPath;
+        }
+        if (!SaveSettings()) return;
+        if (await _updates.UpdateAsync(stop, folder) && !IsDisposed)
+        {
+            Restarting = true;
+            DialogResult = DialogResult.OK;
+        }
+    }
+
     private void UpdateState()
     {
-        bool problem = _updates.Error != null;
-        _check.Enabled = _download.Enabled = !_updates.Busy;
+        bool updating = _updates.Updating;
+        bool problem = _updates.Error != null && !updating;
+        bool available = _updates.Available != null;
+        _versions.Text = available ? $"{AppUpdates.Installed}   →   {_updates.Available}" : $"Установлена {AppUpdates.Installed}";
+        if (!updating || !_progress.Visible)
+        {
+            _progress.Visible = updating;
+            _automatic.Visible = !updating;
+            _save.Enabled = _cancel.Enabled = !updating;
+            foreach (var option in _options.Values) option.Enabled = !updating;
+            AcceptButton = updating ? null : _save;
+            CancelButton = updating ? _check : _cancel;
+            _check.DialogResult = DialogResult.None;
+            _check.Icon = updating ? Glyph.Close : problem ? Glyph.None : Glyph.Refresh;
+        }
+        _check.Enabled = updating ? !_updates.Installing : !_updates.Busy;
+        _check.Text = updating ? "Отменить" : "Проверить";
+        _download.Enabled = !_updates.Busy;
+        _download.Visible = !updating && (problem || available);
         _copyIssue.Text = "Отчёт";
         _copyIssue.Visible = problem;
-        _automatic.Text = problem ? "Раз в сутки" : "Проверять раз в сутки";
-        _download.Visible = problem || _updates.Available != null;
-        _download.Text = problem ? "Версии ↗" : "Скачать EXE";
+        _automatic.Text = problem || (available && ChangedSettings) ? "Раз в сутки" : "Проверять раз в сутки";
+        _download.Text = !available ? "Версии ↗"
+            : _updates.ManualDownload ? "Выбрать папку…"
+            : ChangedSettings ? "Сохранить и обновить" : "Обновить";
+        if (updating)
+        {
+            _progress.SetProgress(_updates.Percent);
+            _updateNote.Text = _updates.ProgressText;
+            return;
+        }
         _updateNote.Text = (_updates.Busy, _updates.Available, _updates.Error, _updates.LastCheck) switch
         {
             (true, _, _, _) => "Проверяем последнюю версию на GitHub…",
             (_, _, { } error, _) => error,
-            (_, { } version, _, _) => $"Доступна версия {version}. Скачайте EXE, закройте приложение и замените старый файл новым.",
-            (_, _, _, { } last) => $"Новых версий нет. Проверено {last.LocalDateTime:dd.MM.yyyy в HH:mm}.",
-            _ => "Нажмите «Проверить», чтобы найти новую версию. Скачивание вручную."
+            (_, { }, _, _) => "«Коробки» скачают и проверят файл, установят обновление и перезапустятся.",
+            (_, _, _, { } last) => $"Установлена последняя версия. Проверено {last.LocalDateTime:dd.MM.yyyy в HH:mm}.",
+            _ => "Приложение само скачает и установит обновление после вашего подтверждения."
         };
+    }
+
+    private sealed class DownloadTrack : Control, IThemeControl
+    {
+        private Palette _palette = Palette.Light;
+        private int _percent;
+
+        internal DownloadTrack()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            Dock = DockStyle.Fill;
+            AccessibleRole = AccessibleRole.ProgressBar;
+            TabStop = false;
+        }
+
+        public void UsePalette(Palette palette) { _palette = palette; Invalidate(); }
+
+        internal void SetProgress(int percent)
+        {
+            _percent = Math.Clamp(percent, 0, 100);
+            AccessibleName = $"Загружено {_percent} %";
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.Clear(_palette.Surface);
+            float h = 7f * DeviceDpi / 96, y = (Height - h) / 2;
+            Artwork.Round(e.Graphics, new RectangleF(0, y, Width, h), h / 2, _palette.Border);
+            Artwork.Round(e.Graphics, new RectangleF(0, y, Width * (_percent / 100f), h), h / 2, _palette.Accent);
+        }
     }
 
     private void SelectMode(ThemeMode mode)
@@ -211,6 +323,7 @@ internal sealed class AppearanceDialog : ThemedDialog
             button.AccessibleDescription = button.Chosen ? "Выбранная тема" : "Выбрать тему";
         }
         ApplyPalette(Palette.Resolve(mode));
+        UpdateState();
     }
 }
 

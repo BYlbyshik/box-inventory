@@ -48,6 +48,12 @@ javac -encoding UTF-8 -d ./build/checks ./src/inventory/boxes/DocSpacePath.java 
 java -cp ./build/checks inventory.boxes.DocSpaceChecks
 ```
 
+Для проверки HTTP-клиента Android запустите эмулятор с Android 9 или новее. В PowerShell 7.4+ укажите его серийный номер из `adb devices`. Тест выполняется в отдельном процессе, перехватывает только собственные запросы и использует имитации ответов DocSpace. Реальный портал и ключ не требуются.
+
+```powershell
+./tests/Test-DocSpace.ps1 -Sdk $env:ANDROID_HOME -Serial emulator-5554
+```
+
 Для проверки на двух устройствах выберите Mesh и введите одну тестовую фразу. Создайте коробку, добавьте предмет с фото, откройте его на втором устройстве. После изменения количества на ПК проверьте ту же наклейку сканером телефона.
 
 ## Сторонние библиотеки

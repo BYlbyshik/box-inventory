@@ -12,6 +12,7 @@ import java.util.List;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.Manifest;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -827,9 +828,17 @@ public final class MainActivity extends Activity {
     }
 
     private String syncMessage() {
+        DocSpaceIssue issue = sync.portalIssue();
+        if (issue != null && screen.equals("cloud")) {
+            return issue.title + "\n" + issue.detail + "\n\n" + issue.hint + "\n\n" + lastSyncTime();
+        }
         String current = sync.status();
         if (!current.isEmpty()) return current;
-        if (sync.lastSync() == 0) return "Ожидаем первую синхронизацию";
+        return lastSyncTime();
+    }
+
+    private String lastSyncTime() {
+        if (sync.lastSync() == 0) return "Первая синхронизация ещё не завершена";
         String time = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT,
                 java.text.DateFormat.SHORT, russian).format(new Date(sync.lastSync()));
         return "Последняя синхронизация: " + time;
@@ -842,9 +851,7 @@ public final class MainActivity extends Activity {
             ui.add(status, ui.text(sync.accountLabel(), 17, ui.ink, true), 0);
             syncStatus = ui.text(syncMessage(), 14, ui.muted, false);
             ui.add(status, syncStatus, 5);
-            ui.add(status, ui.button("Синхронизировать сейчас", true,
-                    () -> work("Синхронизация…", "Не удалось связаться с хранилищем",
-                            () -> { sync.refresh(true); return sync.load(); }, this::reloaded)), 11);
+            ui.add(status, ui.button("Синхронизировать сейчас", true, this::syncNow), 11);
             ui.add(status, ui.button("Отключить", false, () ->
                     new AlertDialog.Builder(this).setTitle("Отключить синхронизацию?")
                             .setMessage("Коробки останутся доступны на этом телефоне.")
@@ -861,6 +868,11 @@ public final class MainActivity extends Activity {
         option("ONLYOFFICE DocSpace", "API-ключ и папка на вашем портале", R.drawable.ic_folder,
                 () -> docForm(DocAction.SYNC));
         option("Резервные копии", "Сохранить архив с фотографиями", R.drawable.ic_archive, () -> navigate("backups"));
+    }
+
+    private void syncNow() {
+        work("Синхронизация…", "Не удалось связаться с хранилищем",
+                () -> { sync.refresh(true); return sync.load(); }, this::reloaded);
     }
 
     private void confirmConnection(Runnable action) {
@@ -917,12 +929,65 @@ public final class MainActivity extends Activity {
     }
 
     private enum DocAction {
-        SYNC("Подключить DocSpace", "Подключить"),
+        SYNC("DocSpace", "Подключить"),
         UPLOAD("Копия в DocSpace", "Загрузить"),
         RESTORE("Копия из DocSpace", "Далее");
 
         final String title, button;
         DocAction(String title, String button) { this.title = title; this.button = button; }
+    }
+
+    private Dialog docWindow(LinearLayout content, String title) {
+        Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        dialog.setTitle(title);
+        dialog.setContentView(scrollable(content));
+        dialog.getWindow().setBackgroundDrawable(ui.shape(ui.paper, 22));
+        dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+        dialog.show();
+        int width = Math.min(ui.dp(460), getResources().getDisplayMetrics().widthPixels - ui.dp(32));
+        dialog.getWindow().setLayout(width, WindowManager.LayoutParams.WRAP_CONTENT);
+        return dialog;
+    }
+
+    private void docResult(String title, String detail, String hint, boolean success,
+                           String secondary, Runnable back, String primary, Runnable next) {
+        LinearLayout content = ui.column();
+        ui.pad(content, 20, 20);
+        int tone = success ? (ui.dark ? 0xFF75DBBC : 0xFF116C51) : (ui.dark ? 0xFFFFB598 : 0xFF9E3D18);
+        TextView label = ui.text(success ? "DocSpace  ·  Проверка" : "DocSpace  ·  Ошибка", 14, tone, true);
+        ui.prefix(label, success ? R.drawable.ic_check : R.drawable.ic_warning, tone, 20);
+        ui.add(content, label, 0);
+        ui.add(content, ui.text(title, 23, ui.ink, true), 10);
+        TextView steps = ui.text(detail, 15, ui.ink, true);
+        steps.setLineSpacing(ui.dp(4), 1);
+        steps.setBackground(ui.shape(ui.surface, 12));
+        ui.pad(steps, 13, 12);
+        ui.add(content, steps, 14);
+        ui.add(content, ui.text(hint, 15, ui.muted, false), 12);
+        LinearLayout actions = ui.row();
+        ui.add(content, actions, 18);
+        Dialog dialog = docWindow(content, title);
+        if (secondary != null) ui.equal(actions, ui.button(secondary, false, () -> {
+            dialog.dismiss();
+            if (back != null) back.run();
+        }), 0);
+        ui.equal(actions, ui.button(primary, true, () -> {
+            dialog.dismiss();
+            next.run();
+        }), secondary == null ? 0 : 8);
+    }
+
+    private void syncFailure(DocSpaceIssue issue, Runnable retry, boolean first) {
+        String hint = first ? "Подключение сохранено. Первая синхронизация не завершена.\n\n" + issue.hint : issue.hint;
+        if (issue.needsKey()) {
+            docResult(issue.title, issue.detail, hint, false, "Закрыть", null,
+                    "Ввести ключ", () -> docForm(DocAction.SYNC));
+        } else {
+            docResult(issue.title, issue.detail, hint, false, "Настройки", () -> docForm(DocAction.SYNC),
+                    "Повторить", retry);
+        }
     }
 
     private void docForm(DocAction action) {
@@ -933,54 +998,98 @@ public final class MainActivity extends Activity {
         String path = backup ? prefs.getString("docFolder", sync.folderPath()) : sync.folderPath();
         if (path.isEmpty()) path = DocSpacePath.DEFAULT;
         LinearLayout form = ui.column();
-        ui.pad(form, 20, 6);
+        ui.pad(form, 20, 18);
+        LinearLayout heading = ui.row();
+        TextView title = ui.text(action.title, 23, ui.ink, true);
+        ui.prefix(title, R.drawable.ic_cloud, ui.accent, 26);
+        ui.equal(heading, title, 0);
+        ui.add(form, heading, 0);
         EditText portal = ui.field("https://portal.onlyoffice.com", oldPortal, 240);
         portal.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        formField(form, "Адрес портала", portal);
+        TextView portalError = docField(form, "Адрес портала", portal);
         EditText key = ui.field("Вставьте API-ключ", "", 8192);
         key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         key.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         key.setSaveEnabled(false);
-        formField(form, "API-ключ", key);
-        ui.add(form, ui.text("Создайте ключ в DocSpace в разделе «Инструменты разработчика → API-ключи».",
+        TextView keyError = docField(form, "API-ключ", key);
+        ui.add(form, ui.text("В DocSpace откройте «Инструменты разработчика» → «API-ключи».",
                 13, ui.muted, false), 6);
         EditText target = ui.field(restore ? "ID ZIP-файла" : DocSpacePath.DEFAULT,
                 restore ? prefs.getString("docFile", "") : path, restore ? 10 : DocSpacePath.MAX_LENGTH);
         if (restore) target.setInputType(InputType.TYPE_CLASS_NUMBER);
         else target.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        formField(form, restore ? "ID файла архива" : "Папка в DocSpace", target);
+        TextView targetError = docField(form, restore ? "ID файла архива" : "Папка в DocSpace", target);
         if (!restore) {
-            ui.add(form, ui.text("Введите путь от «Моих документов» или ID папки. Если папок нет, приложение создаст их.\n"
-                    + "Пример пути — Склад/Коробки.", 13, ui.muted, false), 6);
+            ui.add(form, ui.text("Путь от «Моих документов», например Склад/Коробки, или ID общей папки.",
+                    13, ui.muted, false), 6);
+            TextView info = ui.text("«Проверить» покажет, можно ли открыть папку. Проверка не меняет данные и настройки.",
+                    14, ui.muted, false);
+            info.setBackground(ui.shape(ui.surface, 12));
+            ui.pad(info, 13, 12);
+            ui.add(form, info, 14);
         }
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(action.title)
-                .setView(scrollable(form)).setPositiveButton(action.button, null)
-                .setNegativeButton("Отмена", null).create();
+        LinearLayout actions = ui.row();
+        ui.add(form, actions, 16);
+        Dialog dialog = docWindow(form, action.title);
+        heading.addView(ui.iconButton("Закрыть", R.drawable.ic_clear, ui.muted, dialog::dismiss));
         dialog.setOnDismissListener(ignored -> key.setText(""));
-        dialog.show();
-        if (dialog.getWindow() != null) dialog.getWindow().setBackgroundDrawable(ui.shape(ui.paper, 20));
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+        Button submit = ui.button(action.button, true, dialog::dismiss);
+        Button check = ui.button(restore ? "Отмена" : "Проверить", false, dialog::dismiss);
+        ui.equal(actions, check, 0);
+        ui.equal(actions, submit, 8);
+        View.OnClickListener request = view -> {
+            boolean checking = view == check;
+            portalError.setVisibility(View.GONE);
+            keyError.setVisibility(View.GONE);
+            targetError.setVisibility(View.GONE);
             String host = value(portal);
             DocSpace client;
             try { CloudStorage.Portal.portalAddress(host); }
-            catch (IllegalArgumentException error) { fieldError(portal, error); return; }
+            catch (IllegalArgumentException error) { fieldError(portal, portalError, error.getMessage()); return; }
             try { client = new DocSpace(host, value(key)); }
-            catch (IllegalArgumentException error) { fieldError(key, error); return; }
+            catch (IllegalArgumentException error) { fieldError(key, keyError, error.getMessage()); return; }
             String id;
             try { id = restore ? DocSpacePath.numericId(value(target)) : DocSpacePath.parse(value(target)); }
-            catch (IllegalArgumentException error) { fieldError(target, error); return; }
+            catch (IllegalArgumentException error) { fieldError(target, targetError, error.getMessage()); return; }
             Consumer<Exception> onFailure = error -> {
-                if (action == DocAction.SYNC) render();
-                new AlertDialog.Builder(this).setTitle("Не удалось выполнить запрос")
-                        .setMessage(DocSpace.feedback(error)).setPositiveButton("Понятно", null).show();
+                DocSpaceIssue issue = client.issue(error);
+                if (client.saved) {
+                    dialog.dismiss();
+                    render();
+                    syncFailure(issue, this::syncNow, true);
+                    return;
+                }
+                EditText focus = issue.needsKey() ? key : issue.status == 403 || issue.status == 404
+                        || error instanceof DocSpacePath.Problem || issue.step == DocSpaceIssue.Step.CREATE ? target : portal;
+                docResult(issue.title, issue.detail, issue.hint, false, checking ? "Повторить" : null,
+                        check::performClick, "Исправить", () -> {
+                            if (issue.needsKey() || issue.status == 403 || issue.status == 404 ||
+                                    error instanceof DocSpacePath.Problem || error instanceof java.net.UnknownHostException) {
+                                fieldError(focus, focus == key ? keyError : focus == target ? targetError : portalError, issue.title);
+                                return;
+                            }
+                            focus.requestFocus();
+                            focus.setSelection(focus.length());
+                        });
             };
-            if (action == DocAction.SYNC) {
-                confirmConnection(() -> work("Подключаем DocSpace…", () -> {
+            if (checking) {
+                work(client, "Проверяем DocSpace…", () -> client.check(id), found -> {
+                    String missing = action == DocAction.SYNC ? "при подключении" : "при загрузке";
+                    docResult(found == null ? "Папку нужно создать" : "Папка доступна",
+                            "Портал ответил · Ключ принят\n" + (found == null
+                                    ? "Путь найден не полностью" : "Чтение разрешено · ID " + found),
+                            (found == null ? "Создадим недостающие папки " + missing + ", если разрешена запись. " : "")
+                                    + "Право записи не проверялось. Данные и настройки не изменились.",
+                            true, "Назад", null, action.button, submit::performClick);
+                }, onFailure);
+            } else if (action == DocAction.SYNC) {
+                confirmConnection(() -> work(client, "Подключаем DocSpace…", () -> {
                     sync.connectPortal(client, id);
+                    client.begin(DocSpaceIssue.Step.LOCAL);
                     return sync.load();
                 }, latest -> { dialog.dismiss(); reloaded(latest); }, onFailure));
             } else if (restore) {
-                confirmRestore(() -> work("Восстанавливаем…", () -> client.restore(id, files), result -> {
+                confirmRestore(() -> work(client, "Восстанавливаем…", () -> client.restore(id, files), result -> {
                     dialog.dismiss();
                     android.content.SharedPreferences.Editor settings = prefs.edit()
                             .putString("docPortal", host).putString("docFile", id);
@@ -988,7 +1097,8 @@ public final class MainActivity extends Activity {
                     settings.apply();
                     restored(result);
                 }, onFailure));
-            } else work("Загружаем в DocSpace…", () -> {
+            } else work(client, "Загружаем в DocSpace…", () -> {
+                client.begin(DocSpaceIssue.Step.EXPORT);
                 File archive = backupFile();
                 try { return client.upload(archive, id); }
                 finally { archive.delete(); }
@@ -1001,12 +1111,32 @@ public final class MainActivity extends Activity {
                         .setNeutralButton("Копировать ID", (result, which) -> getSystemService(ClipboardManager.class)
                                 .setPrimaryClip(ClipData.newPlainText("ID файла DocSpace", fileId))).show();
             }, onFailure);
-        });
+        };
+        if (!restore) check.setOnClickListener(request);
+        submit.setOnClickListener(request);
     }
 
-    private void fieldError(EditText field, IllegalArgumentException error) {
+    private TextView docField(LinearLayout form, String label, EditText input) {
+        formField(form, label, input);
+        int color = ui.dark ? 0xFFFFB598 : 0xFF9E3D18;
+        TextView warning = ui.text("", 14, color, true);
+        ui.prefix(warning, R.drawable.ic_warning, color, 18);
+        warning.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        warning.setVisibility(View.GONE);
+        ui.add(form, warning, 5);
+        input.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence value, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence value, int start, int before, int count) { }
+            @Override public void afterTextChanged(Editable value) { warning.setVisibility(View.GONE); }
+        });
+        return warning;
+    }
+
+    private void fieldError(EditText field, TextView warning, String message) {
+        warning.setText(message);
+        warning.setVisibility(View.VISIBLE);
         field.requestFocus();
-        field.setError(error.getMessage());
+        field.setSelection(field.length());
     }
 
     private void reloaded(Inventory latest) {
@@ -1237,18 +1367,28 @@ public final class MainActivity extends Activity {
     }
 
     private <T> void work(String progress, String failed, Callable<T> operation, Consumer<T> success) {
-        work(progress, operation, success, error -> {
+        work(null, progress, operation, success, error -> {
+            if (error instanceof DocSpaceIssue) {
+                syncFailure((DocSpaceIssue) error, () -> work(progress, failed, operation, success), false);
+                return;
+            }
             String feedback = error instanceof CloudStorage.HttpError
                     ? " Проверьте доступ к хранилищу. " + error.getMessage() + "." : "";
             notice(failed + "." + feedback);
         });
     }
 
-    private <T> void work(String progress, Callable<T> operation, Consumer<T> success, Consumer<Exception> failure) {
+    private <T> void work(DocSpace client, String progress, Callable<T> operation, Consumer<T> success, Consumer<Exception> failure) {
         if (busy) return;
         hideKeyboard();
         busy = true;
         AlertDialog waiting = new AlertDialog.Builder(this).setMessage(progress).setCancelable(false).show();
+        if (client != null) {
+            waiting.getWindow().setBackgroundDrawable(ui.shape(ui.paper, 20));
+            client.progress = message -> runOnUiThread(() -> {
+                if (waiting.isShowing()) waiting.setMessage(message);
+            });
+        }
         IO.execute(() -> {
             try {
                 T result = operation.call();

@@ -83,6 +83,11 @@ final class DocSpacePath {
     }
 
     static String resolve(String input, Folders api) throws Exception {
+        return resolve(input, api, true);
+    }
+
+    /** A missing path is a normal result during a read-only connection check. */
+    static String resolve(String input, Folders api, boolean createMissing) throws Exception {
         String[] parts = parse(input).split("/");
         boolean byId = parts[0].matches("[0-9]+");
         String parent = byId ? parts[0] : numericId(api.myDocuments());
@@ -90,12 +95,13 @@ final class DocSpacePath {
             String name = parts[i];
             String id = find(api.children(parent), name);
             if (id == null) {
+                if (!createMissing) return null;
                 String created;
                 try {
                     created = numericId(api.create(parent, name));
                 } catch (Conflict conflict) {
                     id = find(api.children(parent), name);
-                    if (id == null) throw (IOException) conflict.getCause();
+                    if (id == null) throw conflict;
                     parent = id;
                     continue;
                 }

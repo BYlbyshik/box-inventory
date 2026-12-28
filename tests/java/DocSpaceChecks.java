@@ -44,6 +44,12 @@ public final class DocSpaceChecks {
         System.out.println("OK  API key validation and Bearer header");
 
         Fake api = new Fake();
+        Fake probe = new Fake();
+        check(DocSpacePath.resolve("Коробки/2026", probe, false) == null && probe.count == 0);
+        probe.create("10", "Коробки");
+        check(DocSpacePath.resolve("коробки", probe, false).equals("11"));
+        check(DocSpacePath.resolve("11/2026", probe, false) == null && probe.count == 1);
+        System.out.println("OK  Connection checks never create folders");
         check(DocSpacePath.resolve(" ", api).equals("11"));
         check(api.tree.get("10").get(0).title.equals("Коробки"));
         check(DocSpacePath.resolve("коробки", api).equals("11") && api.count == 1);

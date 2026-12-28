@@ -126,14 +126,16 @@ interface CloudStorage {
     }
 
     final class Portal implements CloudStorage {
-        private final URI base;
+        final DocSpace client;
         private final String folder;
-        private final String authorization;
 
         Portal(String address, String folder, String authorization) {
-            base = portalAddress(address);
+            this(new DocSpace(portalAddress(address), authorization), folder);
+        }
+
+        Portal(DocSpace client, String folder) {
+            this.client = client;
             this.folder = DocSpacePath.numericId(folder);
-            this.authorization = authorization;
         }
 
         static URI portalAddress(String address) {
@@ -141,6 +143,7 @@ interface CloudStorage {
             try { uri = URI.create(address); }
             catch (IllegalArgumentException invalid) { throw new IllegalArgumentException("Введите HTTPS-адрес портала."); }
             if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null || uri.getUserInfo() != null
+                    || uri.getPort() == 0 || uri.getPort() > 65535
                     || uri.getQuery() != null || uri.getFragment() != null
                     || (!uri.getRawPath().isEmpty() && !uri.getRawPath().equals("/"))) {
                 throw new IllegalArgumentException("Введите HTTPS-адрес портала без пути и параметров.");
@@ -148,15 +151,28 @@ interface CloudStorage {
             return uri.resolve("/");
         }
 
+        private JSONObject page(int offset, int limit) throws Exception {
+            client.begin(DocSpaceIssue.Step.LIST);
+            URI page = client.portal.resolve("api/2.0/files/" + folder + "?count=" + limit + "&withSubFolders=false&startIndex=" + offset);
+            JSONObject listing = client.getJson(page).getJSONObject("response");
+            if (!folder.equals(DocSpacePath.numericId(listing.getJSONObject("current").getString("id")))) {
+                throw new DocSpacePath.Problem("DocSpace вернул другую папку. Проверьте её ID.");
+            }
+            return listing;
+        }
+
+        void checkFolder() throws Exception {
+            JSONObject listing = page(0, 1);
+            listing.getJSONArray("files");
+            listing.getJSONArray("folders");
+            listing.getInt("total");
+        }
+
         @Override public Map<String, String> list() throws Exception {
             Map<String, String> result = new LinkedHashMap<>();
             int offset = 0;
             while (true) {
-                URI page = base.resolve("api/2.0/files/" + folder + "?count=100&withSubFolders=false&startIndex=" + offset);
-                JSONObject listing = getJson(page, authorization).getJSONObject("response");
-                if (!folder.equals(DocSpacePath.numericId(listing.getJSONObject("current").getString("id")))) {
-                    throw new DocSpacePath.Problem("DocSpace вернул другую папку. Проверьте её ID.");
-                }
+                JSONObject listing = page(offset, 100);
                 JSONArray files = listing.getJSONArray("files");
                 for (int i = 0; i < files.length(); i++) {
                     JSONObject file = files.getJSONObject(i);
@@ -170,30 +186,15 @@ interface CloudStorage {
         }
 
         @Override public byte[] download(String cloudId) throws Exception {
-            URI addr = base.resolve("api/2.0/files/file/" + DocSpacePath.numericId(cloudId) + "/presigneduri");
-            URI signed = base.resolve(getJson(addr, authorization).getString("response"));
-            for (int redirects = 0; redirects < 5; redirects++) {
-                HttpURLConnection request = connect(signed, null);
-                try {
-                    int status = request.getResponseCode();
-                    if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
-                        String location = request.getHeaderField("Location");
-                        if (location == null) throw new HttpError(status);
-                        signed = signed.resolve(location);
-                        continue;
-                    }
-                    return read(request, SyncJournal.RECORD_LIMIT);
-                } finally { request.disconnect(); }
-            }
-            throw new IOException("Не удалось получить файл DocSpace");
+            return client.download(cloudId, input -> {
+                ByteArrayOutputStream result = new ByteArrayOutputStream();
+                InventoryFiles.transfer(input, result, SyncJournal.RECORD_LIMIT);
+                return result.toByteArray();
+            });
         }
 
         @Override public void upload(String name, File data) throws Exception {
-            String boundary = "box-" + UUID.randomUUID();
-            String header = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"File\"; filename=\""
-                    + name + "\"\r\nContent-Type: application/octet-stream\r\n\r\n";
-            multipart(base.resolve("api/2.0/files/" + folder + "/upload"),
-                    authorization, "multipart/form-data", boundary, header, data);
+            client.sendFile(folder, name, data, false);
         }
     }
 }

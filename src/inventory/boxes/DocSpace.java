@@ -15,24 +15,51 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Consumer;
+
+import static inventory.boxes.DocSpaceIssue.Step;
 
 final class DocSpace implements DocSpacePath.Folders {
     final URI portal;
     final String authorization;
+    private Step step = Step.ROOT;
+    private int responseCode;
+    Consumer<String> progress;
+    boolean saved;
 
     DocSpace(String address, String apiKey) {
-        portal = CloudStorage.Portal.portalAddress(address);
-        authorization = DocSpacePath.authorization(apiKey);
+        this(CloudStorage.Portal.portalAddress(address), DocSpacePath.authorization(apiKey));
+    }
+
+    DocSpace(URI portal, String authorization) {
+        this.portal = portal;
+        this.authorization = authorization;
+    }
+
+    void begin(Step next) {
+        step = next;
+        responseCode = 0;
+        if (progress != null) progress.accept(next.label + "…");
+    }
+
+    DocSpaceIssue issue(Exception error) { return DocSpaceIssue.describe(step, error, responseCode); }
+
+    String check(String path) throws Exception {
+        String id = DocSpacePath.resolve(path, this, false);
+        if (id != null) new CloudStorage.Portal(this, id).checkFolder();
+        return id;
     }
 
     @Override public String myDocuments() throws Exception {
-        return CloudStorage.getJson(portal.resolve("api/2.0/files/@my?count=1"), authorization)
+        begin(Step.ROOT);
+        return getJson(portal.resolve("api/2.0/files/@my?count=1"))
                 .getJSONObject("response").getJSONObject("current").getString("id");
     }
 
     @Override public List<DocSpacePath.Child> children(String parent) throws Exception {
+        begin(Step.SEARCH);
         URI endpoint = portal.resolve("api/2.0/files/" + DocSpacePath.numericId(parent) + "/subfolders");
-        JSONArray children = CloudStorage.getJson(endpoint, authorization).getJSONArray("response");
+        JSONArray children = getJson(endpoint).getJSONArray("response");
         List<DocSpacePath.Child> folders = new ArrayList<>();
         for (int i = 0; i < children.length(); i++) {
             JSONObject folder = children.getJSONObject(i);
@@ -42,6 +69,7 @@ final class DocSpace implements DocSpacePath.Folders {
     }
 
     @Override public String create(String parent, String title) throws Exception {
+        begin(Step.CREATE);
         URI endpoint = portal.resolve("api/2.0/files/folder/" + DocSpacePath.numericId(parent));
         HttpURLConnection request = connect(endpoint, true);
         try {
@@ -60,19 +88,25 @@ final class DocSpace implements DocSpacePath.Folders {
 
     String upload(File archive, String folder) throws Exception {
         String target = DocSpacePath.resolve(folder, this);
-        HttpURLConnection request = connect(portal.resolve("api/2.0/files/" + target + "/upload"), true);
+        return sendFile(target, archive.getName(), archive, true);
+    }
+
+    String sendFile(String target, String name, File data, boolean archive) throws Exception {
+        begin(Step.UPLOAD);
+        HttpURLConnection request = connect(portal.resolve("api/2.0/files/" + DocSpacePath.numericId(target) + "/upload"), true);
         try {
             request.setRequestMethod("POST");
             request.setDoOutput(true);
             String boundary = "inventory-" + UUID.randomUUID();
             byte[] header = ("--" + boundary + "\r\nContent-Disposition: form-data; name=\"File\"; filename=\""
-                    + archive.getName() + "\"\r\nContent-Type: application/zip\r\n\r\n").getBytes(StandardCharsets.UTF_8);
+                    + name + "\"\r\nContent-Type: application/" + (archive ? "zip" : "octet-stream")
+                    + "\r\n\r\n").getBytes(StandardCharsets.UTF_8);
             byte[] ending = ("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8);
             request.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
-            request.setFixedLengthStreamingMode(archive.length() + header.length + ending.length);
-            try (OutputStream output = request.getOutputStream(); InputStream data = new FileInputStream(archive)) {
+            request.setFixedLengthStreamingMode(data.length() + header.length + ending.length);
+            try (OutputStream output = request.getOutputStream(); InputStream input = new FileInputStream(data)) {
                 output.write(header);
-                InventoryFiles.transfer(data, output, InventoryFiles.MAX_ARCHIVE + 1024 * 1024);
+                InventoryFiles.transfer(input, output, archive ? InventoryFiles.MAX_ARCHIVE + 1024 * 1024 : SyncJournal.RECORD_LIMIT);
                 output.write(ending);
             }
             return DocSpacePath.numericId(json(request).getJSONArray("response").getJSONObject(0).getString("id"));
@@ -82,28 +116,46 @@ final class DocSpace implements DocSpacePath.Folders {
     }
 
     Inventory restore(String id, InventoryFiles files) throws Exception {
+        return download(id, input -> {
+            begin(Step.RESTORE);
+            return files.restore(input);
+        });
+    }
+
+    interface Reader<T> { T read(InputStream data) throws Exception; }
+
+    <T> T download(String id, Reader<T> reader) throws Exception {
+        begin(Step.LINK);
         HttpURLConnection lookup = connect(portal.resolve("api/2.0/files/file/" + DocSpacePath.numericId(id) + "/presigneduri"), true);
         URI source;
         try {
-            source = portal.resolve(json(lookup).getString("response"));
+            Object link = json(lookup).get("response");
+            if (!(link instanceof String) || ((String) link).trim().isEmpty()) throw new IllegalArgumentException();
+            source = portal.resolve((String) link);
         } finally {
             lookup.disconnect();
         }
-        for (int attempt = 0; attempt < 4; attempt++) {
+        begin(Step.DOWNLOAD);
+        for (int attempt = 0; attempt < 5; attempt++) {
             if (!"https".equalsIgnoreCase(source.getScheme()) || source.getHost() == null || source.getUserInfo() != null) {
-                throw new IOException("DocSpace вернул неподдерживаемый адрес архива");
+                throw new IllegalArgumentException();
             }
             HttpURLConnection download = connect(source, false);
             try {
-                int status = download.getResponseCode();
+                responseCode = 0;
+                int status = responseCode = download.getResponseCode();
                 if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
                     String location = download.getHeaderField("Location");
-                    if (location == null) throw new IOException("DocSpace не вернул адрес архива");
+                    if (location == null || attempt == 4) throw new CloudStorage.HttpError(status);
                     source = source.resolve(location);
                     continue;
                 }
                 CloudStorage.check(status);
-                try (InputStream input = download.getInputStream()) { return files.restore(input); }
+                String type = download.getContentType();
+                if (type != null && type.split(";", 2)[0].trim().equalsIgnoreCase("text/html")) {
+                    throw new IllegalArgumentException();
+                }
+                try (InputStream input = download.getInputStream()) { return reader.read(input); }
             } finally {
                 download.disconnect();
             }
@@ -123,25 +175,20 @@ final class DocSpace implements DocSpacePath.Folders {
         return connection;
     }
 
-    private static JSONObject json(HttpURLConnection connection) throws Exception {
-        CloudStorage.check(connection.getResponseCode());
+    JSONObject getJson(URI endpoint) throws Exception {
+        HttpURLConnection request = connect(endpoint, true);
+        try { return json(request); }
+        finally { request.disconnect(); }
+    }
+
+    private JSONObject json(HttpURLConnection connection) throws Exception {
+        responseCode = connection.getResponseCode();
+        CloudStorage.check(responseCode);
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         try (InputStream data = connection.getInputStream()) {
-            InventoryFiles.transfer(data, output, 1024 * 1024);
+            InventoryFiles.transfer(data, output, 5 * 1024 * 1024);
         }
         return new JSONObject(output.toString("UTF-8"));
     }
 
-    static String feedback(Exception error) {
-        if (error instanceof DocSpacePath.Problem) return error.getMessage();
-        if (error instanceof CloudStorage.HttpError) {
-            int status = ((CloudStorage.HttpError) error).status;
-            if (status == 401) return "Проверьте API-ключ DocSpace и срок его действия.";
-            if (status == 403) return "Проверьте права ключа на доступ к файлам и создание папок.";
-            if (status == 404) return "Проверьте адрес портала и ID папки или файла.";
-            if (status == 429) return "Слишком много запросов. Повторите позже.";
-            return "DocSpace ответил HTTP " + status + ".";
-        }
-        return "Проверьте адрес портала и подключение к сети.";
-    }
 }

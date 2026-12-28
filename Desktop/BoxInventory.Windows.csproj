@@ -6,7 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AssemblyName>BoxInventory-Windows</AssemblyName>
-    <Version>1.4.0</Version>
+    <Version>1.5.0</Version>
     <Product>Коробки</Product>
     <Description>Каталог коробок и печать QR-этикеток</Description>
     <ApplicationIcon>BoxInventory.ico</ApplicationIcon>

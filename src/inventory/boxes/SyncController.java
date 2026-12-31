@@ -84,6 +84,10 @@ final class SyncController {
         return snapshot;
     }
     synchronized boolean hasJournal() { return journal.active(); }
+    synchronized Inventory deleteBox(Inventory.Box expected) throws Exception {
+        return edit(current -> current.removeBox(expected));
+    }
+
     synchronized Inventory edit(Consumer<Inventory> mutation) throws Exception {
         Inventory before = journal.inventory();
         Inventory changed = Inventory.decode(before.encode());

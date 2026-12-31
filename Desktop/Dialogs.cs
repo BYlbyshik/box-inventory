@@ -97,7 +97,7 @@ internal sealed class AppearanceDialog : ThemedDialog
         FormClosed += (_, _) => _updates.Changed -= UpdateState;
 
         var guide = new SurfacePanel { Padding = new Padding(13, 9, 13, 11), Margin = new Padding(0, 10, 0, 0) };
-        var shortcuts = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 6 };
+        var shortcuts = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 7 };
         shortcuts.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         shortcuts.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         var heading = CatalogWindow.Caption("Сочетания клавиш", AppFonts.Strong);
@@ -110,10 +110,11 @@ internal sealed class AppearanceDialog : ThemedDialog
             ("Обновление и печать", "F5  /  Ctrl+P"),
             ("Открыть фото предмета", "Пробел"),
             ("Новая коробка или предмет в Mesh", "Ctrl+N  /  Ctrl+Shift+N"),
-            ("Изменить выбранное в Mesh", "F2")
+            ("Изменить выбранное в Mesh", "F2"),
+            ("Удалить коробку из каталога", "Delete")
         })
         {
-            shortcuts.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
+            shortcuts.RowStyles.Add(new RowStyle(SizeType.Absolute, 20));
             shortcuts.Controls.Add(CatalogWindow.Caption(action, AppFonts.Small, Tone.Muted), 0, row);
             var hint = CatalogWindow.Caption(keys, AppFonts.Small, Tone.Accent);
             hint.AutoSize = true;
@@ -449,7 +450,7 @@ internal sealed class PortalDialog : ThemedDialog
         var fields = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 9 };
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         AddField(_portal, "Адрес портала", "Только HTTPS и имя портала, без пути к папке.");
-        AddField(_key, "API-ключ", "Создайте ключ в инструментах разработчика DocSpace с правом чтения.");
+        AddField(_key, "API-ключ", "Для просмотра достаточно чтения. Для удаления коробок нужна запись.");
         AddField(_folder, "Папка базы", "Путь в «Моих документах», например Склад/Коробки, или ID общей папки.");
         var card = new SurfacePanel { Padding = new Padding(17, 8, 17, 9), Margin = Padding.Empty };
         card.Controls.Add(fields);
@@ -505,7 +506,7 @@ internal sealed class PortalDialog : ThemedDialog
         foreach (var label in _captions.Values) label.ForeColor = _palette.Text;
         _captions[_key].Text = _key.TextLength == 0 && _savedMark != null
             ? $"API-ключ   ·   Сохранённая метка {_savedMark}" : "API-ключ";
-        _feedback.ShowState("Просмотр и печать", "Проверка без изменений",
+        _feedback.ShowState("Подключение к папке", "Проверка без изменений",
             "«Проверить» не меняет текущую базу. «Подключить» сохранит доступ и создаст недостающие папки, если у ключа есть право записи.", _palette.Accent);
     }
 

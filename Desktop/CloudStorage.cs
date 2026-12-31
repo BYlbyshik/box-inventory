@@ -41,6 +41,15 @@ internal abstract class CloudStorage
 
     internal abstract Task<Dictionary<string, string>> List(CancellationToken stop);
     internal abstract Task<byte[]> Download(string id, CancellationToken stop);
+    internal virtual Task UploadDeletion(string name, byte[] payload, CancellationToken stop) =>
+        Task.FromException(new NotSupportedException("Это хранилище не поддерживает удаление коробок."));
+
+    protected static ByteArrayContent DeletionFile(string name, byte[] payload)
+    {
+        if (!Catalog.IsRecord(name) || name.EndsWith('\n') || payload.Length is 0 or > Catalog.RecordLimit)
+            throw new InvalidDataException("Некорректная запись об удалении коробки.");
+        return new ByteArrayContent(payload) { Headers = { ContentType = new("application/octet-stream") } };
+    }
 
     internal static CloudStorage From(CloudLogin login) => login.Mode == "google"
         ? new DriveCloud(login.ClientId!, login.ClientSecret!, login.Token!)
@@ -57,7 +66,9 @@ internal abstract class CloudStorage
 
     protected static async Task<byte[]> Read(HttpResponseMessage response, int limit, CancellationToken stop)
     {
-        response.EnsureSuccessStatusCode();
+        // Keep server-supplied reason phrases out of any diagnostics.
+        if (!response.IsSuccessStatusCode)
+            throw new HttpRequestException($"HTTP {(int)response.StatusCode}", null, response.StatusCode);
         if (response.Content.Headers.ContentLength > limit) throw new InvalidDataException("Превышен размер файла.");
         using Stream input = await response.Content.ReadAsStreamAsync(stop);
         using var buffer = new MemoryStream();
@@ -73,16 +84,16 @@ internal abstract class CloudStorage
         return buffer.ToArray();
     }
 
-    protected static async Task<JsonDocument> Json(HttpRequestMessage request, CancellationToken stop)
+    protected static async Task<JsonDocument> Json(HttpRequestMessage request, CancellationToken stop, HttpClient? transport = null)
     {
-        using HttpResponseMessage response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, stop);
+        using HttpResponseMessage response = await (transport ?? Http).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, stop);
         return JsonDocument.Parse(await Read(response, 5 * 1024 * 1024, stop));
     }
 
     protected static string Encode(string value) => Uri.EscapeDataString(value);
 }
 
-internal sealed class DriveCloud(string clientId, string clientSecret, string refreshToken) : CloudStorage
+internal sealed class DriveCloud(string clientId, string clientSecret, string refreshToken, HttpClient? transport = null) : CloudStorage
 {
     internal const string Scope = "https://www.googleapis.com/auth/drive.appdata";
     private const string Api = "https://www.googleapis.com/drive/v3/";
@@ -168,11 +179,11 @@ internal sealed class DriveCloud(string clientId, string clientSecret, string re
     private static string UrlSafe(byte[] data) =>
         Convert.ToBase64String(data).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
-    private static async Task<JsonDocument> Token(Dictionary<string, string> form, CancellationToken stop)
+    private static async Task<JsonDocument> Token(Dictionary<string, string> form, CancellationToken stop, HttpClient? transport = null)
     {
         using var request = Request(HttpMethod.Post, TokenApi);
         request.Content = new FormUrlEncodedContent(form);
-        return await Json(request, stop);
+        return await Json(request, stop, transport);
     }
 
     private void SetAccess(JsonElement token)
@@ -189,7 +200,7 @@ internal sealed class DriveCloud(string clientId, string clientSecret, string re
             {
                 ["client_id"] = clientId, ["client_secret"] = clientSecret, ["grant_type"] = "refresh_token",
                 ["refresh_token"] = refreshToken
-            }, stop);
+            }, stop, transport);
             SetAccess(response.RootElement);
         }
         return "Bearer " + _access;
@@ -198,7 +209,7 @@ internal sealed class DriveCloud(string clientId, string clientSecret, string re
     private async Task<JsonDocument> Get(string path, CancellationToken stop)
     {
         using var request = Request(HttpMethod.Get, new Uri(Api + path), await Authorization(stop));
-        return await Json(request, stop);
+        return await Json(request, stop, transport);
     }
 
     internal override async Task<Dictionary<string, string>> List(CancellationToken stop)
@@ -224,8 +235,33 @@ internal sealed class DriveCloud(string clientId, string clientSecret, string re
     internal override async Task<byte[]> Download(string id, CancellationToken stop)
     {
         using var request = Request(HttpMethod.Get, new Uri(Api + "files/" + Encode(id) + "?alt=media"), await Authorization(stop));
-        using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, stop);
+        using var response = await (transport ?? Http).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, stop);
         return await Read(response, Catalog.RecordLimit, stop);
+    }
+
+    internal override async Task UploadDeletion(string name, byte[] payload, CancellationToken stop)
+    {
+        stop.ThrowIfCancellationRequested();
+        using var file = DeletionFile(name, payload);
+        var url = new Uri("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart");
+        using var request = Request(HttpMethod.Post, url, await Authorization(stop));
+        string metadata = JsonSerializer.Serialize(new { name, parents = new[] { "appDataFolder" } });
+        request.Content = new MultipartContent("related")
+        {
+            new StringContent(metadata, Encoding.UTF8, "application/json"),
+            file
+        };
+        try
+        {
+            using var response = await Json(request, stop, transport);
+            var result = response.RootElement;
+            if (result.ValueKind == JsonValueKind.Object && result.TryGetProperty("id", out var id)
+                && id.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(id.GetString())
+                && (!result.TryGetProperty("name", out var savedName)
+                    || savedName.ValueKind == JsonValueKind.String && savedName.ValueEquals(name))) return;
+        }
+        catch (JsonException) { /* A successful HTTP status alone does not confirm the write. */ }
+        throw new InvalidDataException("Google Диск не подтвердил запись. Обновите каталог и проверьте коробку.");
     }
 }
 
@@ -358,7 +394,7 @@ internal sealed class PortalCloud(string portal, string folder, string authoriza
         private readonly PortalTrace _trace = trace ?? new();
 
         internal async Task<T> Send<T>(PortalStep step, string path, CancellationToken stop,
-            Func<JsonElement, T> parse, string? newTitle = null, string? folderId = null)
+            Func<JsonElement, T> parse, HttpContent? body = null, string? folderId = null)
         {
             stop.ThrowIfCancellationRequested();
             progress?.Invoke(step);
@@ -366,10 +402,9 @@ internal sealed class PortalCloud(string portal, string folder, string authoriza
             try
             {
                 var url = new Uri(portal, "api/2.0/files/" + path);
-                using var request = Request(newTitle == null ? HttpMethod.Get : HttpMethod.Post, url, authorization);
+                using var request = Request(body == null ? HttpMethod.Get : HttpMethod.Post, url, authorization);
                 if (step == PortalStep.Link) BypassCache(request);
-                if (newTitle != null)
-                    request.Content = new StringContent(JsonSerializer.Serialize(new { title = newTitle }), Encoding.UTF8, "application/json");
+                request.Content = body;
                 using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, stop);
                 await _trace.Observe(response, stop);
                 if (!response.IsSuccessStatusCode) throw PortalIssue.Http(step, response.StatusCode, _trace);
@@ -410,7 +445,8 @@ internal sealed class PortalCloud(string portal, string folder, string authoriza
             string created;
             try
             {
-                created = await Send(PortalStep.Create, "folder/" + parent, stop, data => Id(data.GetProperty("id").ToString()), title, parent);
+                using var body = new StringContent(JsonSerializer.Serialize(new { title }), Encoding.UTF8, "application/json");
+                created = await Send(PortalStep.Create, "folder/" + parent, stop, data => Id(data.GetProperty("id").ToString()), body, parent);
             }
             catch (PortalIssue e) when (e.Status is HttpStatusCode.BadRequest or HttpStatusCode.Conflict)
             {
@@ -559,4 +595,15 @@ internal sealed class PortalCloud(string portal, string folder, string authoriza
     }
 
     internal override Task<byte[]> Download(string id, CancellationToken stop) => Start().Download(_folder, id, stop);
+
+    internal override async Task UploadDeletion(string name, byte[] payload, CancellationToken stop)
+    {
+        using var body = new MultipartFormDataContent { { DeletionFile(name, payload), "File", name } };
+        await Start().Send(PortalStep.Upload, $"{_folder}/upload", stop, data =>
+        {
+            var file = data[0];
+            if (file.TryGetProperty("title", out var title) && !title.ValueEquals(name)) throw new InvalidDataException();
+            return Id(file.GetProperty("id").ToString());
+        }, body, _folder);
+    }
 }

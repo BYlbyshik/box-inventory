@@ -7,6 +7,7 @@ import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
@@ -26,6 +27,15 @@ final class Inventory {
     Box find(String id) {
         for (Box box : boxes) if (box.id.equals(id)) return box;
         return null;
+    }
+
+    void removeBox(Box expected) {
+        Box current = find(expected.id);
+        if (current == null) throw new IllegalStateException("Коробка уже удалена.");
+        if (!current.sameContents(expected)) {
+            throw new IllegalStateException("Коробка изменилась. Проверьте содержимое и подтвердите удаление заново.");
+        }
+        boxes.remove(current);
     }
 
     Set<String> photos() {
@@ -99,6 +109,16 @@ final class Inventory {
         Item find(String id) {
             for (Item item : items) if (item.id.equals(id)) return item;
             return null;
+        }
+
+        private boolean sameContents(Box other) {
+            if (!name.equals(other.name) || !place.equals(other.place) || items.size() != other.items.size()) return false;
+            for (int i = 0; i < items.size(); i++) {
+                Item a = items.get(i), b = other.items.get(i);
+                if (!a.id.equals(b.id) || !a.name.equals(b.name) || a.quantity != b.quantity
+                        || !Objects.equals(a.photo, b.photo)) return false;
+            }
+            return true;
         }
     }
 

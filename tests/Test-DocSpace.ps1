@@ -1,4 +1,4 @@
-# Run the HTTP checks in a separate app_process on a test emulator.
+# Run the HTTP, update and journal checks in separate processes on a test emulator.
 param(
     [Parameter(Mandatory)][string]$Serial,
     [string]$Sdk = $env:ANDROID_HOME,
@@ -14,7 +14,7 @@ $work = Join-Path $repo 'build/docspace-http'
 New-Item -ItemType Directory -Force "$work/classes", "$work/dex" | Out-Null
 $files = 'CloudStorage','DocSpace','DocSpaceIssue','DocSpaceReport','DocSpaceTrace','DocSpacePath','Inventory','InventoryFiles','SyncJournal','GitHubRelease','ApkUpdate','UpdateShare' |
     ForEach-Object { "$repo/src/inventory/boxes/$_.java" }
-javac --release 11 -encoding UTF-8 -cp $jar -d "$work/classes" $files "$PSScriptRoot/android/DocSpaceHttpChecks.java" "$PSScriptRoot/android/ReleaseChecks.java"
+javac --release 11 -encoding UTF-8 -cp $jar -d "$work/classes" $files "$PSScriptRoot/android/DocSpaceHttpChecks.java" "$PSScriptRoot/android/ReleaseChecks.java" "$PSScriptRoot/android/DeletionChecks.java"
 jar -cf "$work/tests.jar" -C "$work/classes" .
 & $d8 --lib $jar --min-api 28 --output "$work/dex" "$work/tests.jar"
 [IO.File]::WriteAllText("$work/sample.zip", 'DEMO-BYTES')
@@ -22,3 +22,4 @@ jar -cf "$work/tests.jar" -C "$work/classes" .
 & $Adb -s $Serial push "$work/sample.zip" /data/local/tmp/boxinventory-sample.zip
 & $Adb -s $Serial shell 'CLASSPATH=/data/local/tmp/boxinventory-http.dex app_process /system/bin inventory.boxes.DocSpaceHttpChecks /data/local/tmp/boxinventory-sample.zip'
 & $Adb -s $Serial shell 'CLASSPATH=/data/local/tmp/boxinventory-http.dex app_process /system/bin inventory.boxes.ReleaseChecks'
+& $Adb -s $Serial shell 'CLASSPATH=/data/local/tmp/boxinventory-http.dex app_process /system/bin inventory.boxes.DeletionChecks'

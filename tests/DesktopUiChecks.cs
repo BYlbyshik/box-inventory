@@ -20,6 +20,7 @@ internal static class DesktopUiChecks
                     CheckCorners(button, palette, palette.Window);
                     surface.Controls.Add(button);
                     CheckCorners(button, palette, palette.Surface);
+                    CheckDeleteConfirmation(palette);
                 }
                 CheckViewport();
             }
@@ -29,7 +30,26 @@ internal static class DesktopUiChecks
         thread.Start();
         thread.Join();
         if (failure != null) throw new InvalidOperationException("Windows UI regression", failure);
-        Console.WriteLine("OK  Light and dark button corners, selection and independent scroll position");
+        Console.WriteLine("OK  Light and dark button corners, safe delete confirmation, selection and independent scroll position");
+    }
+
+    private static void CheckDeleteConfirmation(Palette palette)
+    {
+        var box = new Box(Guid.NewGuid().ToString(), "Кабели", "Полка 1",
+            [new Item(Guid.NewGuid().ToString(), "USB", 3, "photo.jpg")]);
+        using var dialog = new DeleteBoxDialog(box, "DocSpace", palette);
+        if (dialog.CancelButton is not DeskButton { DialogResult: DialogResult.Cancel } cancel ||
+            dialog.AcceptButton != cancel || dialog.ActiveControl != cancel)
+            throw new InvalidOperationException("Enter and Escape must cancel deletion by default");
+
+        static IEnumerable<Control> Descendants(Control root) =>
+            root.Controls.Cast<Control>().SelectMany(child => Descendants(child).Prepend(child));
+        var controls = Descendants(dialog).ToArray();
+        var delete = controls.OfType<DeskButton>().Single(button => button.DialogResult == DialogResult.OK);
+        string text = string.Join(" ", controls.OfType<Label>().Select(label => label.Text));
+        foreach (string part in new[] { box.Name, box.Id[..8].ToUpperInvariant(), "DocSpace", "3 шт.", "1 фото", "QR-код" })
+            if (!text.Contains(part)) throw new InvalidOperationException($"Delete confirmation is missing {part}");
+        CheckCorners(delete, palette, palette.Window);
     }
 
     private static void CheckCorners(Button button, Palette palette, Color expected)

@@ -73,6 +73,7 @@ public final class MainActivity extends Activity {
     private TextView resultTitle, boxCount, unitCount, detailName, detailPlace;
     private View sortBar;
     private LinearLayout root, body, bar, list, header;
+    private Dialog boxDialog;
     private EditText itemName, itemQuantity;
     private Bundle itemDraft;
     private boolean busy;
@@ -149,10 +150,19 @@ public final class MainActivity extends Activity {
         super.onPause();
     }
 
+    @Override protected void onDestroy() {
+        if (boxDialog != null) boxDialog.dismiss();
+        super.onDestroy();
+    }
+
+    private boolean boxScreen() {
+        return screen.equals("box") || screen.equals("item") || screen.equals("qr");
+    }
+
     private void refreshScreen() {
         if (syncStatus != null) updateText(syncStatus, syncMessage());
         if (busy || readingSync || inventory == null || inventory.revision == sync.revision()
-                || !(screen.equals("catalog") || screen.equals("box"))) return;
+                || !(screen.equals("catalog") || boxScreen())) return;
         readingSync = true;
         IO.execute(() -> {
             try {
@@ -174,11 +184,28 @@ public final class MainActivity extends Activity {
     private void applySnapshot(Inventory latest) {
         inventory = latest;
         if (screen.equals("catalog")) updateCatalog();
-        if (screen.equals("box")) {
+        if (boxScreen()) {
             Inventory.Box current = inventory.find(boxId);
-            if (current != null) updateDetail(current);
-            else navigate("catalog");
+            if (current == null) {
+                clearBoxSelection();
+                navigate("catalog");
+                notice("Коробка удалена на другом устройстве.");
+            } else if (screen.equals("box")) updateDetail(current);
         }
+    }
+
+    private void clearBoxSelection() {
+        if (boxDialog != null) boxDialog.dismiss();
+        if (itemDraft != null) clearDraftPhoto();
+        itemDraft = null;
+        boxId = exportBoxId = null;
+    }
+
+    private void trackBoxDialog(Dialog dialog) {
+        boxDialog = dialog;
+        dialog.setOnDismissListener(closed -> {
+            if (boxDialog == dialog) boxDialog = null;
+        });
     }
 
     @Override protected void onSaveInstanceState(Bundle state) {
@@ -204,7 +231,10 @@ public final class MainActivity extends Activity {
         if (screen.equals("settings")) { settings(); return; }
         if (screen.equals("cloud")) { cloud(); return; }
         if (screen.equals("backups")) { backups(); return; }
-        if (box == null) screen = "catalog";
+        if (box == null && boxScreen()) {
+            clearBoxSelection();
+            screen = "catalog";
+        }
         switch (screen) {
             case "box": detail(box); break;
             case "item": if (itemDraft != null) editor(); else showBox(box.id); break;
@@ -537,8 +567,15 @@ public final class MainActivity extends Activity {
     }
 
     private void detail(Inventory.Box box) {
-        layout("Карточка коробки", () -> navigate("catalog"));
-        header.addView(ui.iconButton("Изменить коробку", R.drawable.ic_edit, ui.ink, () -> boxForm(inventory.find(boxId))));
+        layout("Коробка", () -> navigate("catalog"));
+        header.addView(ui.iconButton("Изменить коробку", R.drawable.ic_edit, ui.ink, () -> {
+            Inventory.Box current = inventory.find(box.id);
+            if (current != null) boxForm(current);
+        }));
+        header.addView(ui.iconButton("Удалить коробку", R.drawable.ic_delete, deleteColor(), () -> {
+            Inventory.Box current = inventory.find(box.id);
+            if (current != null) confirmDeleteBox(current);
+        }));
         LinearLayout hero = panel(ui.accent, 20);
         hero.setBackground(ui.banner());
         detailName = ui.text("", 25, Color.WHITE, true);
@@ -623,7 +660,7 @@ public final class MainActivity extends Activity {
     private void photoPreview(String title, String photo) {
         ImageView preview = image(photo, 1080, false);
         preview.setAdjustViewBounds(true);
-        new AlertDialog.Builder(this).setTitle(title).setView(preview).setPositiveButton("Закрыть", null).show();
+        trackBoxDialog(new AlertDialog.Builder(this).setTitle(title).setView(preview).setPositiveButton("Закрыть", null).show());
     }
 
     private LinearLayout panel(int color, int radius) {
@@ -646,6 +683,49 @@ public final class MainActivity extends Activity {
         return number + " " + (tens >= 11 && tens <= 14 ? many : last == 1 ? one : last >= 2 && last <= 4 ? few : many);
     }
 
+    private int deleteColor() { return ui.dark ? 0xFFFFA4AD : 0xFFB42336; }
+
+    private void confirmDeleteBox(Inventory.Box box) {
+        LinearLayout form = ui.column();
+        ui.pad(form, 22, 12);
+        LinearLayout summary = panel(ui.paper, 14);
+        ui.add(summary, ui.text(box.name, 18, ui.ink, true), 0);
+        String location = box.place.isEmpty() ? shortId(box) : box.place + " · " + shortId(box);
+        ui.add(summary, ui.text(location, 14, ui.muted, false), 3);
+        int photos = 0;
+        for (Inventory.Item item : box.items) if (item.photo != null) photos++;
+        String contents = box.items.isEmpty() ? "Коробка пуста"
+                : count(box.items.size(), "позиция", "позиции", "позиций") + " · " + units(box) + " шт. · " + photos + " фото";
+        ui.add(summary, ui.text(contents, 15, ui.ink, true), 9);
+        ui.add(form, summary, 0);
+        String scope = sync.connected() || sync.hasJournal()
+                ? "После синхронизации коробка и её содержимое исчезнут из каталога на всех устройствах."
+                : "Коробка и её содержимое исчезнут из каталога.";
+        ui.add(form, ui.text(scope + " QR-код больше не откроет коробку.", 15, ui.ink, false), 14);
+        ui.add(form, ui.text("Отменить удаление нельзя.", 15, deleteColor(), true), 10);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Удалить коробку?")
+                .setView(scrollable(form)).setNegativeButton("Отмена", null)
+                .setPositiveButton("Удалить", (d, which) -> deleteBox(box)).show();
+        trackBoxDialog(dialog);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(deleteColor());
+        Button cancel = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
+        cancel.setFocusedByDefault(true);
+        cancel.requestFocus();
+    }
+
+    private void deleteBox(Inventory.Box expected) {
+        work(null, "Удаляем коробку…", () -> sync.deleteBox(expected), changed -> {
+            inventory = changed;
+            clearBoxSelection();
+            navigate("catalog");
+            notice("Коробка удалена.");
+        }, error -> {
+            if (error instanceof IllegalStateException) {
+                notice("Коробка изменилась или уже удалена. Проверьте каталог.");
+            } else notice("Не удалось удалить коробку. Повторите попытку.");
+        });
+    }
+
     private void boxForm(Inventory.Box previous) {
         LinearLayout form = ui.column();
         ui.pad(form, 20, 6);
@@ -656,6 +736,7 @@ public final class MainActivity extends Activity {
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle(previous == null ? "Новая коробка" : "Изменить коробку")
                 .setView(scrollable(form)).setNegativeButton("Отмена", null).setPositiveButton("Сохранить", null).create();
         dialog.show();
+        if (previous != null) trackBoxDialog(dialog);
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
             String title = value(name);
             if (title.isEmpty()) { name.setError("Введите название"); return; }
@@ -665,7 +746,7 @@ public final class MainActivity extends Activity {
             edit(next -> {
                 if (previous == null) next.boxes.add(0, new Inventory.Box(id, title, location));
                 else {
-                    Inventory.Box box = next.find(id);
+                    Inventory.Box box = requireBox(next, id);
                     box.name = title;
                     box.place = location;
                 }
@@ -795,7 +876,7 @@ public final class MainActivity extends Activity {
         String oldPhoto = itemDraft.getString("original");
         int delta = quantity - itemDraft.getInt("originalQuantity", 0);
         edit(next -> {
-            Inventory.Box box = next.find(boxId);
+            Inventory.Box box = requireBox(next, boxId);
             Inventory.Item current = box.find(id);
             if (current == null) {
                 if (delta > 0) box.items.add(0, new Inventory.Item(id == null ? Inventory.newId() : id, name, delta, photo));
@@ -829,12 +910,13 @@ public final class MainActivity extends Activity {
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle(item.name).setView(scrollable(form))
                 .setNegativeButton("Отмена", null).setPositiveButton(action, null).create();
         dialog.show();
+        trackBoxDialog(dialog);
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
             int count = quantity(amount, maximum);
             if (count == 0) return;
             dialog.dismiss();
             edit(next -> {
-                Inventory.Box target = next.find(targetId);
+                Inventory.Box target = requireBox(next, targetId);
                 Inventory.Item old = target.find(item.id);
                 if (old == null) return;
                 int index = target.items.indexOf(old);
@@ -858,6 +940,13 @@ public final class MainActivity extends Activity {
         } catch (NumberFormatException ignored) { }
         field.setError("Введите число от 1 до " + maximum);
         return 0;
+    }
+
+    // A peer may have removed the box between opening the editor and saving it.
+    private static Inventory.Box requireBox(Inventory snapshot, String id) {
+        Inventory.Box box = snapshot.find(id);
+        if (box == null) throw new IllegalStateException("Коробка уже удалена");
+        return box;
     }
 
     private void edit(Consumer<Inventory> change, Runnable after) {

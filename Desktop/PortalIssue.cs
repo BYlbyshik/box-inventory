@@ -5,10 +5,10 @@ using System.Text.Json;
 
 namespace BoxInventory.Windows;
 
-internal enum PortalStep { Input, Documents, Search, Folder, Create, List, Link, Download, Save, Local }
+internal enum PortalStep { Input, Documents, Search, Folder, Create, List, Link, Download, Upload, Save, Local }
 internal enum PortalField { None, Portal, Key, Folder }
 
-// A trace lives for one folder check, listing or download. Only fixed labels and numeric IDs survive.
+// A trace lives for one folder check, listing or file transfer. Only fixed labels and numeric IDs survive.
 internal sealed class PortalTrace
 {
     internal int? Folder { get; private set; }
@@ -162,6 +162,7 @@ internal sealed class PortalIssue(PortalStep step, string title, string hint,
         PortalStep.List => "Список файлов",
         PortalStep.Link => "Запрос ссылки на файл",
         PortalStep.Download => "Скачивание файла",
+        PortalStep.Upload => "Запись об удалении коробки",
         PortalStep.Save => "Сохранение подключения",
         _ => "Локальная копия"
     };
@@ -187,6 +188,8 @@ internal sealed class PortalIssue(PortalStep step, string title, string hint,
                 "DocSpace выдал ссылку. Передайте администратору ID файла и время сбоя для проверки доступа и журнала сервера."),
             401 => Problem("Сервер не принял API-ключ",
                 "Проверьте, что ключ создан на этом портале и ещё действует. Вставьте ключ целиком.", PortalField.Key),
+            403 when step == PortalStep.Upload => Problem("Сервер отклонил запись об удалении",
+                "Проверьте права API-ключа на запись в эту папку. Для удаления коробки нужно разрешение на добавление файлов.", PortalField.Folder),
             403 when trace?.Format != "JSON" => Problem("Запрос отклонён без пояснения причины",
                 "Сравните метку ключа и ID папки. Повторите проверку на обоих устройствах в одной сети."),
             403 when step == PortalStep.Create => Problem("Отказ при попытке создания папки",
@@ -212,6 +215,8 @@ internal sealed class PortalIssue(PortalStep step, string title, string hint,
                 "Сервер ответил с ошибкой. Повторите попытку позже или сообщите администратору код HTTP."),
             400 or 409 when step == PortalStep.Create => Problem("Сервер не создал папку",
                 "Проверьте название и путь. Если папка уже существует, укажите её ID.", PortalField.Folder),
+            400 or 409 when step == PortalStep.Upload => Problem("DocSpace не принял запись об удалении",
+                "Обновите каталог. Если коробка осталась, проверьте, разрешено ли добавлять файлы .bin в эту папку.", PortalField.Folder),
             _ => Problem("Сервер отклонил запрос",
                 "Проверьте адрес портала и доступ к API DocSpace. Сообщите администратору код HTTP.")
         };
@@ -246,6 +251,9 @@ internal sealed class PortalIssue(PortalStep step, string title, string hint,
         if (step is PortalStep.Download or PortalStep.Link)
             return new(step, "Некорректный ответ при скачивании",
                 "Обновите каталог. Проверьте доступ к файлу и настройку HTTPS на сервере.", status: status);
+        if (step == PortalStep.Upload)
+            return new(step, "DocSpace не подтвердил запись об удалении",
+                "Обновите каталог и проверьте, осталась ли коробка, прежде чем повторить удаление.", status: status);
         return new(step, "Ответ не похож на данные DocSpace",
             "Сервер ответил. Проверьте адрес портала и доступ к API. Вместо данных могла открыться страница входа.",
             PortalField.Portal, status);

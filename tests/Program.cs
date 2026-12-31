@@ -17,7 +17,9 @@ try
     using var image = new Bitmap(12, 12);
     using var jpeg = new MemoryStream();
     image.Save(jpeg, ImageFormat.Jpeg);
-    a.SaveItem(id, null, "Плёнка", 4, false, jpeg.ToArray());
+    byte[] photo = jpeg.ToArray();
+    await DeletionChecks.Run(root.FullName, photo);
+    a.SaveItem(id, null, "Плёнка", 4, false, photo);
     CopyRecords(a, b);
 
     // Independent edits made while the devices are offline.

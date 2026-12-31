@@ -7,7 +7,13 @@ internal static class DocSpaceChecks
 {
     private const string Portal = "https://inventory.example.test";
     private const string Key = "demo-for-tests";
-    private const string Record = "boxinv-sync-v1-1bcd2345-1234-4567-8212-1c567234bcde.bin";
+    private const string RecordId = "1bcd2345-1234-4567-8212-1c567234bcde";
+    private const string Record = "boxinv-sync-v1-" + RecordId + ".bin";
+    private static readonly byte[] Payload = JsonSerializer.SerializeToUtf8Bytes(new
+    {
+        version = 1, id = RecordId, clock = 2,
+        @event = new { box = "c9024cda-52bd-46cc-b521-1689ce601eba", deleted = true, name = "Коробка удалена", place = "" }
+    });
 
     internal static async Task Run()
     {
@@ -21,9 +27,85 @@ internal static class DocSpaceChecks
         await DownloadErrors();
         await RenewDownloadLinks();
         await PortalHandlerDownloads();
+        await DeletionUploads();
+        Console.WriteLine("OK  Append-only DocSpace and Drive deletion uploads, write refusals and redirect isolation");
         Console.WriteLine("OK  DocSpace handler authorization, exact file and origin, redirect isolation and safe reports");
         Console.WriteLine("OK  Signed link renewal, cancellation, bounded retries and credential isolation");
         Console.WriteLine("OK  DocSpace read-only checks, safe diagnostics, API keys, folder paths, pagination and downloads");
+    }
+
+    private static async Task DeletionUploads()
+    {
+        const string upload = "POST 77/upload";
+        var portal = new Script(
+            (upload, Json(new[] { new { id = 42, title = Record } })),
+            (upload, ApiDenial()),
+            (upload, Redirect()),
+            (upload, Json(Array.Empty<object>())),
+            (upload, Json(new[] { new { id = 0 } })),
+            (upload, Json(new[] { new { id = 43, title = Key } })));
+        using var portalHttp = new HttpClient(portal);
+        var docSpace = new PortalCloud(Portal, "77", "Bearer " + Key, portalHttp);
+        Task Upload() => docSpace.UploadDeletion(Record, Payload, default);
+        await Upload();
+        var denied = await Reject(Upload(), "на запись");
+        Require(denied.Step == PortalStep.Upload && denied.Folder == 77 && denied.Status == HttpStatusCode.Forbidden
+            && denied.Report.Contains("об удалении") && !denied.Report.Contains(Record));
+        await Reject(Upload(), "перенаправил");
+        for (int i = 0; i < 3; i++) await Reject(Upload(), "не подтвердил");
+
+        var google = new DriveScript(
+            new() { Content = JsonContent.Create(new { id = "test-id", name = Record }) },
+            new(HttpStatusCode.Forbidden) { Content = new StringContent(Key), ReasonPhrase = Key },
+            Redirect(), new() { Content = JsonContent.Create(new { error = Key }) },
+            new() { Content = new StringContent("<html>" + Key + "</html>") });
+        using var driveHttp = new HttpClient(google);
+        var drive = new DriveCloud("client", "secret", "refresh", driveHttp);
+        await drive.UploadDeletion(Record, Payload, default);
+        foreach (var status in new[] { HttpStatusCode.Forbidden, HttpStatusCode.Found })
+        {
+            try { await drive.UploadDeletion(Record, Payload, default); throw new Exception("Drive accepted a refusal."); }
+            catch (HttpRequestException e) { Require(e.StatusCode == status && !e.ToString().Contains(Key)); }
+        }
+        for (int i = 0; i < 2; i++)
+        {
+            try { await drive.UploadDeletion(Record, Payload, default); throw new Exception("Drive accepted a missing file ID."); }
+            catch (InvalidDataException e) { Require(e.Message.Contains("не подтвердил") && !e.ToString().Contains(Key)); }
+        }
+        foreach (CloudStorage cloud in new CloudStorage[] { docSpace, drive })
+        {
+            try { await cloud.UploadDeletion(Record, Payload, new CancellationToken(true)); throw new Exception("Ignored cancellation."); }
+            catch (OperationCanceledException) { }
+            try { await cloud.UploadDeletion("../" + Record, Payload, default); throw new Exception("Accepted a path."); }
+            catch (InvalidDataException) { }
+        }
+        Require(portal.Calls == 6 && google.Calls == 6);
+    }
+
+    private sealed class DriveScript(params HttpResponseMessage[] uploads) : HttpMessageHandler
+    {
+        internal int Calls { get; private set; }
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken stop)
+        {
+            Require(request.Method == HttpMethod.Post);
+            if (++Calls == 1)
+            {
+                Require(request.RequestUri!.AbsoluteUri == "https://oauth2.googleapis.com/token"
+                    && request.Headers.Authorization == null && request.Content is FormUrlEncodedContent);
+                return new() { Content = JsonContent.Create(new { access_token = Key, expires_in = 3600 }) };
+            }
+            Require(request.RequestUri!.AbsoluteUri == "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart"
+                && request.Headers.Authorization?.ToString() == "Bearer " + Key);
+            var body = (MultipartContent)request.Content!;
+            Require(body.Headers.ContentType?.MediaType == "multipart/related" && body.Count() == 2);
+            using var metadata = JsonDocument.Parse(await body.First().ReadAsByteArrayAsync(stop));
+            Require(body.First().Headers.ContentType?.MediaType == "application/json"
+                && metadata.RootElement.GetProperty("name").GetString() == Record
+                && metadata.RootElement.GetProperty("parents").EnumerateArray().Single().GetString() == "appDataFolder");
+            Require(body.Last().Headers.ContentType?.MediaType == "application/octet-stream"
+                && (await body.Last().ReadAsByteArrayAsync(stop)).SequenceEqual(Payload));
+            return uploads[Calls - 2];
+        }
     }
 
     private static async Task ExistingAndDownloads()
@@ -455,7 +537,16 @@ internal static class DocSpaceChecks
             }
             if (!apiRequest || target.EndsWith("/presigneduri", StringComparison.Ordinal))
                 Require(request.Headers.CacheControl is { NoCache: true, NoStore: true });
-            if (request.Content != null)
+            if (request.Content is MultipartFormDataContent multipart)
+            {
+                var file = multipart.Single();
+                Require(multipart.Headers.ContentType?.MediaType == "multipart/form-data"
+                    && file.Headers.ContentDisposition?.Name?.Trim('"') == "File"
+                    && file.Headers.ContentDisposition?.FileName?.Trim('"') == Record
+                    && file.Headers.ContentType?.MediaType == "application/octet-stream"
+                    && (await file.ReadAsByteArrayAsync(stop)).SequenceEqual(Payload));
+            }
+            else if (request.Content != null)
             {
                 using var body = JsonDocument.Parse(await request.Content.ReadAsStringAsync(stop));
                 Require(body.RootElement.EnumerateObject().Count() == 1);

@@ -138,11 +138,39 @@ internal sealed class Catalog(string cache) : IMeshJournal
         }
     }
 
+    internal async Task DeleteBoxAsync(Box expected, CloudStorage? cloud, CancellationToken stop)
+    {
+        if (cloud != null) await Pull(cloud, stop);
+        string id = Guid.NewGuid().ToString();
+        byte[] record;
+        lock (_gate)
+        {
+            stop.ThrowIfCancellationRequested();
+            Box? current = Load().FirstOrDefault(candidate => candidate.Id == expected.Id);
+            if (current == null) throw new InvalidOperationException("Коробка уже удалена.");
+            if (current.Name != expected.Name || current.Place != expected.Place || !current.Items.SequenceEqual(expected.Items))
+                throw new InvalidOperationException("Коробка изменилась. Проверьте содержимое и подтвердите удаление заново.");
+
+            // Older v1 readers require name and place on every box event.
+            record = Encode(id, new() { ["box"] = current.Id, ["deleted"] = true, ["name"] = "Коробка удалена", ["place"] = "" });
+            if (cloud == null)
+            {
+                AcceptRecord(id, record);
+                return;
+            }
+        }
+        // Windows does not queue cloud writes. Wait for the server to acknowledge this event.
+        await cloud.UploadDeletion(Path.GetFileName(RecordPath(id)), record, stop);
+        AcceptRecord(id, record);
+    }
+
+    private byte[] Encode(string id, Dictionary<string, object?> change) =>
+        JsonSerializer.SerializeToUtf8Bytes(new { version = 1, id, clock = checked(_clock + 1), @event = change });
+
     private void Append(Dictionary<string, object?> change)
     {
         string id = Guid.NewGuid().ToString();
-        byte[] record = JsonSerializer.SerializeToUtf8Bytes(new { version = 1, id, clock = checked(_clock + 1), @event = change });
-        AcceptRecord(id, record);
+        AcceptRecord(id, Encode(id, change));
     }
 
     private IReadOnlyList<Box> Load()
@@ -150,6 +178,7 @@ internal sealed class Catalog(string cache) : IMeshJournal
         if (_cached != null) return _cached;
         if (!Directory.Exists(_folder)) return [];
         var records = new List<Change>();
+        var deleted = new HashSet<string>();
         foreach (string path in Directory.EnumerateFiles(_folder, "boxinv-sync-v1-*.bin"))
         {
             if (!IsRecord(Path.GetFileName(path))) continue;
@@ -159,6 +188,11 @@ internal sealed class Catalog(string cache) : IMeshJournal
             CheckRecord(root, Path.GetFileName(path), validatePhoto: false);
             _clock = Math.Max(_clock, root.GetProperty("clock").GetInt64());
             JsonElement change = root.GetProperty("event");
+            if (change.TryGetProperty("deleted", out _))
+            {
+                deleted.Add(change.GetProperty("box").GetString()!);
+                continue;
+            }
             string? photoId = OptionalString(change, "photo");
             if (!string.IsNullOrEmpty(photoId))
             {
@@ -187,6 +221,8 @@ internal sealed class Catalog(string cache) : IMeshJournal
         var items = new Dictionary<string, ItemState>();
         foreach (Change change in records.OrderBy(entry => entry.Clock).ThenBy(entry => entry.Id, StringComparer.Ordinal))
         {
+            // Even a later offline edit must not recreate a deleted ID.
+            if (deleted.Contains(change.Box)) continue;
             if (change.Item == null)
             {
                 if (!change.Seed || !boxes.ContainsKey(change.Box))
@@ -234,6 +270,10 @@ internal sealed class Catalog(string cache) : IMeshJournal
         if (id == null || !MeshProtocol.IsId(id) || (item != null && !MeshProtocol.IsId(item)))
             throw new InvalidDataException("Некорректный ID в записи.");
         string? title = OptionalString(change, "name");
+        if (change.TryGetProperty("deleted", out JsonElement deleted)
+            && (deleted.ValueKind != JsonValueKind.True || change.EnumerateObject().Count() != 4
+                || item != null || title == null || OptionalString(change, "place") == null))
+            throw new InvalidDataException("Некорректная запись удаления коробки.");
         if (item == null && (title == null || OptionalString(change, "place") is not { Length: <= 120 })
             || title != null && (title.Trim().Length == 0 || title.Length > 100))
             throw new InvalidDataException("Некорректное название.");

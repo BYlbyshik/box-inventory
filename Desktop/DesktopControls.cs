@@ -16,7 +16,7 @@ internal static class AppFonts
 internal enum Glyph
 {
     None, Box, Search, Cloud, Refresh, Settings, Printer, Photo, Copy, Items, Add, Edit,
-    Network, Folder, Next, Sort, Close, Expand, Pin
+    Network, Folder, Next, Sort, Close, Expand, Pin, Trash
 }
 
 internal static class Artwork
@@ -135,6 +135,13 @@ internal static class Artwork
             case Glyph.Edit:
                 canvas.DrawPolygon(ink, new Point[] { new(4, 15), new(16, 3), new(21, 8), new(9, 20), new(3, 21) });
                 canvas.DrawLine(ink, 14, 5, 19, 10);
+                break;
+            case Glyph.Trash:
+                canvas.DrawLine(ink, 3, 6, 21, 6);
+                canvas.DrawLines(ink, new Point[] { new(9, 6), new(9, 3), new(15, 3), new(15, 6) });
+                canvas.DrawLines(ink, new Point[] { new(5, 6), new(6, 21), new(18, 21), new(19, 6) });
+                canvas.DrawLine(ink, 10, 10, 10, 17);
+                canvas.DrawLine(ink, 14, 10, 14, 17);
                 break;
             case Glyph.Network:
                 canvas.DrawRectangle(ink, 9, 3, 6, 5);
@@ -382,6 +389,12 @@ internal sealed class DeskButton : Button, IThemeControl
         Color ink = Enabled ? _primary ? _palette.OnAccent : _chosen ? _palette.Accent : _palette.Text : _palette.Muted;
         Color fill = !Enabled ? _palette.Field : _primary ? _palette.Accent :
             _pointed || _chosen ? _palette.Highlight : _palette.Surface;
+        if (_glyph == Glyph.Trash && Enabled && !SystemInformation.HighContrast)
+        {
+            Color danger = _palette.IsDark ? Color.FromArgb(255, 168, 179) : Color.FromArgb(177, 32, 55);
+            if (_primary) fill = danger;
+            else ink = danger;
+        }
         if (_primary && _pointed && Enabled) fill = ControlPaint.Dark(fill, .06f);
         if (_pressed && Enabled) fill = ControlPaint.Dark(fill, .12f);
         Color? edge = _primary && Enabled ? null : _chosen ? _palette.Accent : _palette.Border;

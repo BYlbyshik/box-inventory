@@ -40,6 +40,7 @@ internal sealed class CatalogWindow : Form
     private readonly DeskButton _zoom = new("", Glyph.Expand, compact: true) { AccessibleName = "Увеличить фото" };
     private readonly DeskButton _newBox = new("Новая коробка", Glyph.Add, primary: true) { AccessibleName = "Новая коробка" };
     private readonly DeskButton _editBox = new("", Glyph.Edit, compact: true) { AccessibleName = "Изменить коробку" };
+    private readonly DeskButton _deleteBox = new("", Glyph.Trash, compact: true) { AccessibleName = "Удалить коробку" };
     private readonly DeskButton _addItem = new("Добавить", Glyph.Add, primary: true, compact: true) { AccessibleName = "Добавить предмет" };
     private readonly DeskButton _editItem = new("", Glyph.Edit, compact: true) { AccessibleName = "Изменить предмет" };
     private readonly DeskButton _emptyAction = new("", primary: true);
@@ -97,6 +98,7 @@ internal sealed class CatalogWindow : Form
         _tip.SetToolTip(_copy, "Копировать постоянный ID");
         _tip.SetToolTip(_newBox, "Новая коробка  ·  Ctrl+N");
         _tip.SetToolTip(_editBox, "Изменить коробку  ·  F2 в каталоге");
+        _tip.SetToolTip(_deleteBox, "Удалить коробку  ·  Delete в каталоге");
         _tip.SetToolTip(_addItem, "Добавить предмет  ·  Ctrl+Shift+N");
         _tip.SetToolTip(_editItem, "Изменить предмет  ·  F2 в списке предметов");
         _tip.SetToolTip(_zoom, "Увеличить фото  ·  Пробел в списке предметов");
@@ -134,6 +136,7 @@ internal sealed class CatalogWindow : Form
         };
         _newBox.Click += async (_, _) => await EditBoxAsync(null);
         _editBox.Click += async (_, _) => await EditBoxAsync(SelectedBox);
+        _deleteBox.Click += async (_, _) => await DeleteBoxAsync();
         _addItem.Click += async (_, _) => await EditItemAsync(null);
         _editItem.Click += async (_, _) => { if (SelectedItem is { } item) await EditItemAsync(item); };
         _items.MouseDoubleClick += async (_, e) =>
@@ -234,8 +237,8 @@ internal sealed class CatalogWindow : Form
         note.TextAlign = ContentAlignment.TopCenter;
         stack.Controls.Add(note, 0, 1);
         var mesh = new SourceOption(Glyph.Network, "Локальная сеть (Mesh)", "Создание и редактирование на ПК и телефонах в одной сети");
-        var drive = new SourceOption(Glyph.Cloud, "Google Диск", "Просмотр и печать на ПК через общий аккаунт Google");
-        var portal = new SourceOption(Glyph.Folder, "ONLYOFFICE DocSpace", "Просмотр и печать из папки портала по API-ключу");
+        var drive = new SourceOption(Glyph.Cloud, "Google Диск", "Общий аккаунт Google для просмотра, печати и удаления коробок");
+        var portal = new SourceOption(Glyph.Folder, "ONLYOFFICE DocSpace", "Папка по API-ключу. Для удаления коробок нужно право записи");
         mesh.Click += (_, _) => ConnectMesh();
         drive.Click += async (_, _) => await ConnectDrive();
         portal.Click += async (_, _) => await ConnectPortal();
@@ -310,7 +313,8 @@ internal sealed class CatalogWindow : Form
         top.Controls.Add(_title, 1, 0);
         var tools = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Anchor = AnchorStyles.Right, WrapContents = false, Margin = Padding.Empty };
-        _editBox.Margin = new Padding(6, 3, 0, 0);
+        _deleteBox.Margin = _editBox.Margin = new Padding(6, 3, 0, 0);
+        tools.Controls.Add(_deleteBox);
         tools.Controls.Add(_editBox);
         tools.Controls.Add(_print);
         top.Controls.Add(tools, 2, 0);
@@ -555,6 +559,9 @@ internal sealed class CatalogWindow : Form
             case Keys.F2 when _boxList.Focused && _mesh != null:
                 _editBox.PerformClick();
                 return true;
+            case Keys.Delete when _boxList.Focused && SelectedBox != null:
+                _deleteBox.PerformClick();
+                return true;
             case Keys.F2 or Keys.Enter when _items.Focused && _mesh != null:
                 _editItem.PerformClick();
                 return true;
@@ -777,7 +784,7 @@ internal sealed class CatalogWindow : Form
             if (IsDisposed || request.IsCancellationRequested) return;
             bool updateView = !ReferenceEquals(_boxes, boxes) || (_portalIssue != null && _boxes.Count == 0);
             string provider = _login?.Mode == "google" ? "Google Диск" : "DocSpace";
-            SetStatus($"{provider}   ·   Просмотр и печать   ·   {_login?.Account}", online: true);
+            SetStatus($"{provider}   ·   {_login?.Account}", online: true);
             if (updateView) { _boxes = boxes; ShowBoxes(keepPosition: true); }
             _lastUpdated.Text = $"Обновлено в {DateTime.Now:HH:mm}";
         }
@@ -835,6 +842,7 @@ internal sealed class CatalogWindow : Form
         _sync.Enabled = !busy && (_cloud != null || _mesh != null);
         _welcome.Enabled = _account.Enabled = !busy;
         _newBox.Enabled = _editBox.Enabled = _addItem.Enabled = !busy;
+        _deleteBox.Enabled = !busy && SelectedBox != null;
         _editItem.Enabled = !busy && SelectedItem != null;
         _emptyAction.Enabled = !busy;
         if (message != null) SetStatus(message);
@@ -907,6 +915,7 @@ internal sealed class CatalogWindow : Form
         _id.Text = box == null ? "" : "ID  " + box.Id[..8].ToUpperInvariant();
         _tip.SetToolTip(_id, box?.Id ?? "");
         _print.Enabled = box != null;
+        _deleteBox.Enabled = !_busy && box != null;
         _editBox.Visible = _addItem.Visible = _editItem.Visible = _mesh != null;
         string? selected = SelectedItem?.Id;
         var rows = box?.Items.Select(item => new ItemRow(item)).ToArray() ?? [];
@@ -971,7 +980,7 @@ internal sealed class CatalogWindow : Form
                 if (latest != null && !ReferenceEquals(_boxes, latest))
                 {
                     // Use the current projection if a local edit arrived after this exchange.
-                    ReadMesh(catalog);
+                    ReadCatalog(catalog);
                 }
                 if (successful)
                 {
@@ -983,12 +992,55 @@ internal sealed class CatalogWindow : Form
         catch (InvalidOperationException) { }
     }
 
-    private void ReadMesh(Catalog catalog)
+    private void ReadCatalog(Catalog catalog)
     {
         var boxes = catalog.Read();
         if (ReferenceEquals(_boxes, boxes)) return;
         _boxes = boxes;
         ShowBoxes(keepPosition: true);
+    }
+
+    private async Task DeleteBoxAsync()
+    {
+        if (_busy || _catalog is not { } catalog || _login == null || SelectedBox is not { } box) return;
+        CloudStorage? cloud = _cloud;
+        if (_mesh == null && cloud == null) return;
+        string source = _mesh != null ? "Локальная сеть (Mesh)" : $"{_account.Text}   ·   {_login.Account}";
+        using var dialog = new DeleteBoxDialog(box, source, _palette);
+        _poll.Stop();
+        var answer = dialog.ShowDialog(this);
+        if (IsDisposed) return;
+        _poll.Start();
+        if (answer != DialogResult.OK || !ReferenceEquals(_catalog, catalog)) return;
+        // A live sync may have selected the next box while the confirmation was open.
+        if (SelectedBox?.Id != box.Id)
+        {
+            SetStatus("Выбранная коробка уже недоступна. Каталог обновлён.");
+            return;
+        }
+
+        CancelRefresh();
+        Busy(true, "Удаляем коробку…");
+        try
+        {
+            await Task.Run(() => catalog.DeleteBoxAsync(box, cloud, _stop.Token), _stop.Token);
+            if (IsDisposed || !ReferenceEquals(_catalog, catalog)) return;
+            ReadCatalog(catalog);
+            _mesh?.Poke();
+            SetStatus($"Коробка «{box.Name}» удалена.", online: cloud != null || _online);
+        }
+        catch (Exception error)
+        {
+            if (IsDisposed || !ReferenceEquals(_catalog, catalog)) return;
+            if (error is InvalidOperationException) ReadCatalog(catalog);
+            string reason = cloud is DriveCloud && error is HttpRequestException { StatusCode: System.Net.HttpStatusCode.Forbidden }
+                ? "Google Диск отказал в доступе (HTTP 403). Проверьте право записи в данные приложения и подключите аккаунт заново."
+                : Explain(error);
+            if (error is PortalIssue issue) ShowPortalIssue(issue);
+            else SetStatus("Не удалось удалить коробку. " + reason);
+            MessageBox.Show(this, reason, "Не удалось удалить коробку", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally { if (!IsDisposed) Busy(false); }
     }
 
     private async Task EditBoxAsync(Box? previous)
@@ -1003,7 +1055,7 @@ internal sealed class CatalogWindow : Form
             string id = await Task.Run(() => catalog.SaveBox(previous, title, place));
             if (!ReferenceEquals(_catalog, catalog) || IsDisposed) return;
             if (previous == null) _search.Clear();
-            ReadMesh(catalog);
+            ReadCatalog(catalog);
             for (int i = 0; i < _boxList.Items.Count; i++)
                 if ((_boxList.Items[i] as BoxRow)?.Box.Id == id) { _boxList.SelectedIndex = i; break; }
             _mesh?.Poke();
@@ -1027,7 +1079,7 @@ internal sealed class CatalogWindow : Form
             await Task.Run(() => catalog.SaveItem(box.Id, previous, name, quantity, removePhoto,
                 quantity > 0 && photoPath != null ? MeshItemDialog.EncodePhoto(photoPath) : null));
             if (!ReferenceEquals(_catalog, catalog) || IsDisposed) return;
-            ReadMesh(catalog);
+            ReadCatalog(catalog);
             if (previous == null && SelectedBox?.Id == box.Id)
             {
                 var existing = box.Items.Select(item => item.Id).ToHashSet();

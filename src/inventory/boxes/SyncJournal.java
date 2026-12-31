@@ -99,6 +99,7 @@ final class SyncJournal {
         if (active()) return;
         Projection projection = project();
         for (Inventory.Box box : local.boxes) {
+            if (projection.deleted.contains(box.id)) continue;
             if (!projection.boxes.containsKey(box.id)) append(Inventory.newId(), boxEvent(box).put("seed", true));
             for (Inventory.Item item : box.items) {
                 if (!projection.items.containsKey(item.id)) append(Inventory.newId(), itemEvent(box.id, null, item).put("seed", true));
@@ -108,6 +109,13 @@ final class SyncJournal {
     }
 
     void update(Inventory before, Inventory after) throws Exception {
+        for (Inventory.Box old : before.boxes) {
+            if (after.find(old.id) == null) {
+                // Older v1 readers require name and place on every box event.
+                append(Inventory.newId(), new JSONObject().put("box", old.id).put("deleted", true)
+                        .put("name", "Коробка удалена").put("place", ""));
+            }
+        }
         for (Inventory.Box current : after.boxes) {
             Inventory.Box previous = before.find(current.id);
             if (previous == null || !current.name.equals(previous.name) || !current.place.equals(previous.place)) {
@@ -172,6 +180,10 @@ final class SyncJournal {
         long clock = data.getLong("clock");
         JSONObject event = data.getJSONObject("event");
         if (clock < 1 || !Inventory.isId(event.getString("box"))) throw new IOException("Некорректная запись синхронизации");
+        if (event.has("deleted") && (!Boolean.TRUE.equals(event.opt("deleted")) || event.length() != 4
+                || !(event.opt("name") instanceof String) || !(event.opt("place") instanceof String))) {
+            throw new IOException("Некорректная запись удаления коробки");
+        }
         if (event.has("item")) {
             if (!Inventory.isId(event.getString("item"))) throw new IOException("Некорректный ID предмета");
             if (event.has("delta")) {
@@ -271,6 +283,7 @@ final class SyncJournal {
     }
 
     private static final class Projection {
+        final Set<String> deleted = new HashSet<>();
         final Map<String, Inventory.Box> boxes = new LinkedHashMap<>();
         final Map<String, ItemState> items = new LinkedHashMap<>();
         final Map<String, Record> photos = new HashMap<>();
@@ -278,6 +291,13 @@ final class SyncJournal {
         void apply(Record record) throws JSONException {
             JSONObject event = record.event;
             String boxId = event.getString("box");
+            // A box ID is never reused. Late offline edits must not restore it.
+            if (event.has("deleted")) {
+                deleted.add(boxId);
+                boxes.remove(boxId);
+                return;
+            }
+            if (deleted.contains(boxId)) return;
             if (!event.has("item")) {
                 Inventory.Box box = boxes.get(boxId);
                 String name = event.getString("name");
